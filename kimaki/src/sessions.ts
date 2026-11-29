@@ -132,7 +132,7 @@ export async function catalogReady(bot: Pick<Bot, 'opencode'>, directory: string
 
 // Agents a session may switch to (not subagents, not hidden ones). OpenCode lists
 // its default agent (`default_agent`, else build) first: core/src/agent.ts `list`.
-type AgentListItem = Awaited<ReturnType<OpenCodeClient['agent']['list']>>['data'][number]
+export type AgentListItem = Awaited<ReturnType<OpenCodeClient['agent']['list']>>['data'][number]
 
 export async function primaryAgents(bot: Pick<Bot, 'opencode'>, directory: string) {
   const ready = await catalogReady(bot, directory)
@@ -156,13 +156,42 @@ export async function channelDefaults(bot: Pick<Bot, 'db' | 'opencode'>, channel
   return { projectDirectory: row.directory, defaultAgent: agents[0]?.id ?? null }
 }
 
-export async function agentSelection(bot: Bot, { directory, agent, agents }: { directory: string; agent: string; agents?: AgentListItem[] }) {
-  const list = agents ?? (await primaryAgents(bot, directory))
-  if (list instanceof Error) return list
-  const selected = list.find((candidate) => candidate.id.toLowerCase() === agent.toLowerCase() || candidate.name.toLowerCase() === agent.toLowerCase())
-  if (!selected) return new ConfigError({ reason: `Agent \`${agent}\` is not available in this project. Use /agent to select one.` })
-  const model: ModelChoice | null = selected.model ? { ...selected.model, variant: selected.model.variant ?? null } : null
-  return { agent: selected.id, model }
+export async function agentSelection(
+  bot: Bot,
+  { directory, agent, agents }: { directory: string; agent: string; agents?: AgentListItem[] },
+): Promise<
+  ConfigError | OpenCodeUnavailableError | OpenCodeError | { agent: string; model: ModelChoice | null; agents?: AgentListItem[] }
+> {
+  const wanted = (candidate: AgentListItem) => candidate.id.toLowerCase() === agent.toLowerCase() || candidate.name.toLowerCase() === agent.toLowerCase()
+  const toResult = (list: AgentListItem[]) => {
+    const selected = list.find(wanted)
+    if (!selected) return null
+    const model: ModelChoice | null = selected.model ? { ...selected.model, variant: selected.model.variant ?? null } : null
+    return { agent: selected.id, model, agents: list }
+  }
+
+  if (agents && agents.some(wanted)) {
+    const found = toResult(agents)
+    if (found) return found
+  }
+
+  let lastList: AgentListItem[] | null = null
+  let lastError: ConfigError | OpenCodeUnavailableError | OpenCodeError | null = null
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt > 0) await sleep(200)
+    const list = await primaryAgents(bot, directory)
+    if (list instanceof Error) {
+      lastError = list
+      continue
+    }
+    lastList = list
+    const found = toResult(list)
+    if (found) return found
+  }
+  if (lastList) {
+    return new ConfigError({ reason: `Agent \`${agent}\` is not available in this project. Use /agent to select one.` })
+  }
+  return lastError ?? new ConfigError({ reason: `Agent \`${agent}\` is not available in this project. Use /agent to select one.` })
 }
 
 // OpenCode switches the agent and model separately, including the configured variant.
@@ -385,6 +414,8 @@ async function agentAndModel(
     else return selected
   }
   const picked = selected instanceof Error ? null : selected
+  // agentSelection returns the list it actually used: when the requested agent
+  // was missing from the first read, it re-reads a cold catalog until it appears.
   const agentModel = (route.kind === 'steer' && route.agent) ? picked?.model : null
   const global = await globalModel(bot)
   if (global instanceof Error) return global
@@ -392,7 +423,7 @@ async function agentAndModel(
   const model = choice
     ? { providerID: choice.providerID, id: choice.id, ...(choice.variant && { variant: choice.variant }) }
     : undefined
-  return { model, agent: picked?.agent, agents }
+  return { model, agent: picked?.agent, agents: picked?.agents ?? agents }
 }
 
 export async function startSession(
