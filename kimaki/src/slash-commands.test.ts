@@ -1,9 +1,11 @@
 // Dynamic slash command names: Discord allows lowercase [a-z0-9-] names of
 // at most 32 chars and 100 commands per guild.
 
-import { expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
+import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from 'discord.js'
 
-import { attachCommandIds, buildCommands, buildGlobalEssentials, budgetRetryMs, createInteractionRegistry, diffCommands } from './slash-commands.ts'
+import type { Bot } from './bot.ts'
+import { attachCommandIds, buildCommands, buildGlobalEssentials, budgetRetryMs, createInteractionRegistry, diffCommands, registerSlashCommands } from './slash-commands.ts'
 import type { LiveCommand, LiveOption } from './slash-commands.ts'
 
 test('catalog names are sanitized, keep their suffix, skip collisions and MCP prompts, and stop at the dynamic cap', () => {
@@ -296,4 +298,326 @@ test('budgetRetryMs: ignores sub-hour retry_after on a saturated budget, ladder 
   expect(budgetRetryMs(undefined, 0)).toBe(3_600_000)
   // 0 is falsy: treated as absent (no retry_after).
   expect(budgetRetryMs(0, 0)).toBe(3_600_000)
+})
+
+// --- registerSlashCommands against a fake Discord REST: how the global
+// agent shortcut fallback tracks the guild daily-create budget (30034).
+// The reads (guild and global command lists) are answered from memory, and
+// the writes go through a stubbed global fetch that mutates that memory, so
+// a pass sees the list its earlier writes produced. The first guild create
+// parks on a gate: the writes after it (the fallback PUT) are observed
+// deterministically, and a dirty or closed flag set before releasing makes
+// the pass skip its chunked budget-ladder wait (timers/promises sleeps are
+// not faked, so tests avoid that wait entirely).
+
+type OptionJson = { type: number; name: string; description: string; required?: boolean; autocomplete?: boolean; choices?: { name: string; value: string | number }[]; min_value?: number; max_value?: number; min_length?: number; max_length?: number }
+// A recorded write body: the global PUT sends an array, the guild writes a single command.
+type RestBody = { id?: string; name: string; description?: string }
+type RestRequest = { method: string; url: string; body: RestBody | RestBody[] | null }
+
+function response(status: number, body: unknown): Response {
+  return { ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body } as Response
+}
+
+const budgetResponse = (): Response =>
+  response(429, { code: 30034, message: 'The application used too many application commands', retry_after: 300 })
+
+// One orchestrator agent (matches the default KIMAKI_AGENT_SHORTCUT_FILTER)
+// and one plain command: the guild wanted list is the fixed commands plus
+// orchestrator-agent and hello-cmd.
+const testCatalog = {
+  agents: [{ id: 'orchestrator', name: 'Orchestrator', mode: 'primary', hidden: false }],
+  commands: [{ name: 'hello', description: 'Say hello' }],
+  skills: [],
+}
+
+function wantedCommands(): RESTPostAPIChatInputApplicationCommandsJSONBody[] {
+  return buildCommands({ fixed: createInteractionRegistry().definitions, catalog: testCatalog, agentShortcutFilter: 'orchestrator' }).commands
+}
+
+// Live copies of wanted commands, as discord.js would return them, so a
+// guild holding them diffs empty.
+function asLive(commands: readonly RESTPostAPIChatInputApplicationCommandsJSONBody[]): LiveCommand[] {
+  const toLive = (option: OptionJson): LiveOption => ({
+    type: option.type,
+    name: option.name,
+    description: option.description,
+    required: option.required ?? false,
+    autocomplete: option.autocomplete,
+    choices: option.choices,
+    minValue: option.min_value,
+    maxValue: option.max_value,
+    minLength: option.min_length,
+    maxLength: option.max_length,
+  })
+  return commands.map((command) => ({
+    id: `live-${command.name}`,
+    name: command.name,
+    description: command.description,
+    options: (command.options ?? []).map(toLive),
+  }))
+}
+
+// The bot surface registerSlashCommands touches: an OpenCode client
+// answering testCatalog and a Discord client whose command lists live in
+// memory. Writes mutate the memory like the real API (a guild create adds
+// the command, the global bulk overwrite replaces the global list).
+function makeFakeBot({
+  guildIds,
+  guildLive,
+  guildCreate,
+  catalogGate,
+}: {
+  guildIds: string[]
+  guildLive: ReadonlyMap<string, LiveCommand[]>
+  guildCreate: () => Response | Promise<Response>
+  // Parks the second catalog read (a queued pass, before its guild loop) so
+  // the test can change Discord state in between.
+  catalogGate?: ReturnType<typeof gate>
+}) {
+  const requests: RestRequest[] = []
+  const globalLive = new Map<string, LiveCommand>()
+  const guildMaps = new Map([...guildLive].map(([guildId, commands]) => [guildId, new Map(commands.map((command) => [command.id, command]))]))
+  const fetchMock = vi.fn(async (url: string | URL, init?: { method?: string; body?: string }): Promise<Response> => {
+    const method = init?.method ?? 'GET'
+    const urlText = String(url)
+    const body = init?.body ? (JSON.parse(init.body) as RestBody | RestBody[]) : null
+    requests.push({ method, url: urlText, body })
+    const guildMatch = urlText.match(/\/applications\/[^/]+\/guilds\/([^/]+)\/commands/)
+    if (guildMatch) {
+      const commands = guildMaps.get(guildMatch[1]!) ?? new Map<string, LiveCommand>()
+      if (method === 'POST') {
+        const outcome = await guildCreate()
+        const create = Array.isArray(body) ? body[0] : body
+        if (outcome.ok && create) {
+          commands.set(`guild-${create.name}`, { id: `guild-${create.name}`, name: create.name, description: create.description ?? '', options: [] })
+        }
+        return outcome
+      }
+      return response(200, {})
+    }
+    if (method === 'PUT') {
+      // Global bulk overwrite: the sent list replaces the global list.
+      globalLive.clear()
+      for (const command of Array.isArray(body) ? body : []) {
+        globalLive.set(command.name, { id: command.id ?? `global-${command.name}`, name: command.name, description: command.description ?? '', options: [] })
+      }
+    }
+    return response(200, {})
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const guildCache = new Map(guildIds.map((id) => [id, { id }]))
+  const discord = {
+    token: 'token',
+    application: {
+      id: 'app-1',
+      commands: {
+        fetch: async (options?: { guildId?: string }) => (options?.guildId ? (guildMaps.get(options.guildId) ?? new Map<string, LiveCommand>()) : globalLive),
+      },
+    },
+    guilds: { cache: guildCache },
+    on: () => undefined,
+  }
+  const opencode = {
+    subscribe: () => () => undefined,
+    endpoint: {
+      client: {
+        integration: { list: async () => ({ data: [] }) },
+        agent: { list: async () => ({ data: [...testCatalog.agents] }) },
+        command: { list: async () => ({ data: [...testCatalog.commands] }) },
+        skill: { list: async () => ({ data: [] }) },
+      },
+    },
+  }
+  let catalogReads = 0
+  const features = {
+    waitForPlugin: async () => {
+      catalogReads++
+      if (catalogReads >= 2 && catalogGate) {
+        catalogGate.arrive()
+        await catalogGate.wait()
+      }
+      return {}
+    },
+  }
+  const bot = { discord, opencode, features } as unknown as Bot
+  return {
+    bot,
+    requests,
+    // Replaces a guild's live list (the recovery: its creates landed elsewhere).
+    setGuildLive: (guildId: string, commands: LiveCommand[]) => {
+      guildMaps.set(guildId, new Map(commands.map((command) => [command.id, command])))
+    },
+    // A guild leaving between passes (the prune path).
+    removeGuild: (guildId: string) => void guildCache.delete(guildId),
+  }
+}
+
+const globalPuts = (requests: RestRequest[]): RestBody[][] =>
+  requests.filter((request) => request.method === 'PUT').map((request) => (Array.isArray(request.body) ? request.body : []))
+const guildPostNames = (requests: RestRequest[]): Array<string | undefined> =>
+  requests.filter((request) => request.method === 'POST').map((request) => (Array.isArray(request.body) ? request.body[0] : request.body)?.name)
+
+// Parks the pass inside the first guild create until released: after the
+// gate the pass runs to its end in one go, and a dirty or closed flag set
+// before releasing keeps it off the chunked budget-ladder wait.
+function gatedBudgetCreate() {
+  const park = gate()
+  return {
+    guildCreate: (): Promise<Response> => {
+      park.arrive()
+      return park.wait().then(() => budgetResponse())
+    },
+    entered: park.arrived,
+    release: park.release,
+  }
+}
+
+// A one-shot gate: the caller awaits `arrived`, changes what the parked code
+// will see, then calls release to let it through.
+function gate() {
+  let release: (() => void) | null = null
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let arrive: (() => void) | null = null
+  const arrived = new Promise<void>((resolve) => {
+    arrive = resolve
+  })
+  return { arrived, release: () => release!(), wait: () => released, arrive: () => arrive!() }
+}
+
+function startRegistration(bot: Bot) {
+  return registerSlashCommands(bot, createInteractionRegistry(), { globalDirectory: '/global', apiBase: 'https://discord.example/api', globalCommands: true })
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+test('healthy guild: the globals stay essentials-only, no duplicate agent shortcuts', async () => {
+  const { bot, requests } = makeFakeBot({
+    guildIds: ['guild-1'],
+    guildLive: new Map([['guild-1', asLive(wantedCommands())]]),
+    guildCreate: () => response(200, {}),
+  })
+  const commands = startRegistration(bot)
+  await commands.registerAll()
+  await commands.stop()
+  // One global PUT: the fixed essentials only; the guild already shows the shortcuts.
+  const puts = globalPuts(requests)
+  expect(puts).toHaveLength(1)
+  expect(puts[0]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'queue'])
+  // The guild is content-complete: no create attempts at all.
+  expect(guildPostNames(requests)).toEqual([])
+})
+
+test('guild budget-blocked with its agent shortcut missing: a follow-up global PUT registers the fallback', async () => {
+  const blocked = gatedBudgetCreate()
+  const { bot, requests } = makeFakeBot({
+    guildIds: ['guild-1'],
+    guildLive: new Map([['guild-1', []]]),
+    guildCreate: blocked.guildCreate,
+  })
+  const commands = startRegistration(bot)
+  commands.registerAll()
+  await blocked.entered
+  // Before the guild creates: only the essentials are global.
+  expect(globalPuts(requests)).toHaveLength(1)
+  // Stopping while parked skips the budget-ladder wait; the pass still
+  // finishes its current work first.
+  const stopped = commands.stop()
+  blocked.release()
+  await stopped
+  // The same pass registered the fallback globals: essentials plus the
+  // missing shortcut; command shortcuts stay guild-only.
+  const puts = globalPuts(requests)
+  expect(puts).toHaveLength(2)
+  expect(puts[1]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'orchestrator-agent', 'queue'])
+  // One guild create was attempted and answered 429 (30034).
+  expect(guildPostNames(requests)).toHaveLength(1)
+})
+
+test('guild budget-blocked on non-agent commands only: no fallback in the globals', async () => {
+  const blocked = gatedBudgetCreate()
+  // Everything present except the -cmd shortcut: the only blocked create is
+  // not an agent shortcut, so the globals stay essentials-only.
+  const live = asLive(wantedCommands().filter((command) => !command.name.endsWith('-cmd')))
+  const { bot, requests } = makeFakeBot({
+    guildIds: ['guild-1'],
+    guildLive: new Map([['guild-1', live]]),
+    guildCreate: blocked.guildCreate,
+  })
+  const commands = startRegistration(bot)
+  commands.registerAll()
+  await blocked.entered
+  const stopped = commands.stop()
+  blocked.release()
+  await stopped
+  // The single blocked create is the plain command shortcut.
+  expect(guildPostNames(requests)).toEqual(['hello-cmd'])
+  // One global PUT (the pass start): no fallback followed it.
+  const puts = globalPuts(requests)
+  expect(puts).toHaveLength(1)
+  expect(puts[0]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'queue'])
+})
+
+test('guild recovers: a follow-up global PUT removes the fallback again', async () => {
+  const blocked = gatedBudgetCreate()
+  const state = makeFakeBot({
+    guildIds: ['guild-1'],
+    guildLive: new Map([['guild-1', []]]),
+    guildCreate: blocked.guildCreate,
+  })
+  const commands = startRegistration(state.bot)
+  const pass = commands.registerAll()
+  await blocked.entered
+  // Essentials only so far; the fallback lands after the blocked create.
+  expect(globalPuts(state.requests)).toHaveLength(1)
+  // The guild's list is complete again (its creates landed elsewhere); the
+  // queued second pass sees an empty diff and drops the fallback.
+  state.setGuildLive('guild-1', asLive(wantedCommands()))
+  // Dirty: the parked pass skips its ladder wait and runs another pass.
+  commands.registerAll()
+  blocked.release()
+  await pass
+  await commands.stop()
+  const puts = globalPuts(state.requests)
+  expect(puts).toHaveLength(3)
+  // Pass 1 added the fallback; pass 2 (the recovered guild) removed it.
+  expect(puts[1]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'orchestrator-agent', 'queue'])
+  expect(puts[2]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'queue'])
+  // The recovery pass sent no guild creates: the diff was empty.
+  expect(guildPostNames(state.requests)).toHaveLength(1)
+})
+
+test('a blocked guild that leaves the bot does not keep the fallback', async () => {
+  const blocked = gatedBudgetCreate()
+  // The queued second pass parks on its catalog read: the guild leaves while
+  // it is parked, after pass 1's own prune saw it still present.
+  const secondRead = gate()
+  const state = makeFakeBot({
+    guildIds: ['guild-1'],
+    guildLive: new Map([['guild-1', []]]),
+    guildCreate: blocked.guildCreate,
+    catalogGate: secondRead,
+  })
+  const commands = startRegistration(state.bot)
+  const pass = commands.registerAll()
+  await blocked.entered
+  // Dirty: the parked pass skips its ladder wait and runs another pass.
+  commands.registerAll()
+  blocked.release()
+  await secondRead.arrived
+  // The guild is gone before it could recover: the prune must drop the
+  // fallback even without a clean 'ok' pass.
+  state.removeGuild('guild-1')
+  secondRead.release()
+  await pass
+  await commands.stop()
+  const puts = globalPuts(state.requests)
+  expect(puts).toHaveLength(3)
+  // Pass 1 added the fallback; pass 2 (the pruned guild) removed it.
+  expect(puts[1]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'orchestrator-agent', 'queue'])
+  expect(puts[2]!.map((command) => command.name).sort()).toEqual(['agent', 'model', 'queue'])
 })

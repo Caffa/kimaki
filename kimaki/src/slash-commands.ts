@@ -616,17 +616,23 @@ const GLOBAL_ESSENTIAL_COMMANDS = new Set(['agent', 'model', 'queue'])
 
 // Pure: the "essentials" registered as global application commands (a
 // separate daily budget from guild commands). Contains the fixed /agent,
-// /model and /queue plus orchestrator agent shortcuts (filtered exactly like
-// the guild set); no command or skill shortcuts (those stay guild-only).
-// Globals may share names with guild commands; guild wins at interaction time.
+// /model and /queue; no command or skill shortcuts (those stay guild-only).
+// The orchestrator agent shortcuts (filtered exactly like the guild set)
+// join only while a guild's own shortcuts are missing (includeAgentShortcuts,
+// the daily-budget fallback): globals may share names with guild commands
+// and guild wins at interaction time, so a healthy guild must not show each
+// shortcut twice.
 export function buildGlobalEssentials({
   fixed,
   catalog,
   agentShortcutFilter,
+  includeAgentShortcuts = true,
 }: {
   fixed: readonly RESTPostAPIChatInputApplicationCommandsJSONBody[]
   catalog: Catalog
   agentShortcutFilter?: string
+  // False leaves the agent shortcuts out (guilds healthy: no duplicates).
+  includeAgentShortcuts?: boolean
 }): {
   commands: RESTPostAPIChatInputApplicationCommandsJSONBody[]
   dynamic: Map<string, DynamicCommand>
@@ -634,7 +640,7 @@ export function buildGlobalEssentials({
   const essentialsFixed = fixed.filter((command) => GLOBAL_ESSENTIAL_COMMANDS.has(command.name))
   return buildCommands({
     fixed: essentialsFixed,
-    catalog: { agents: catalog.agents, commands: [], skills: [] },
+    catalog: { agents: includeAgentShortcuts ? catalog.agents : [], commands: [], skills: [] },
     agentShortcutFilter,
   })
 }
@@ -775,6 +781,11 @@ export function registerSlashCommands(
   // Creates that landed this pass: any progress keeps the fast budget
   // cadence; zero progress backs off on the hourly ladder.
   let passTrickleAdds = 0
+  // Guilds whose agent shortcuts are missing because the daily create
+  // budget (30034) blocked their creates: while any is set, the shortcuts
+  // join the global commands as a fallback (globals bill a separate daily
+  // budget), and the mark clears once the guild's own list is complete.
+  const agentShortcutFallbackGuilds = new Map<string, true>()
 
   function logBudgetExhaustion(scope: string, retryAfterMs: number | null | undefined) {
     if (retryAfterMs) {
@@ -811,7 +822,12 @@ export function registerSlashCommands(
     // unchanged commands still exist and must route, and commands Discord has
     // not created yet cannot produce interactions anyway.
     dynamic.set(guild.id, built.dynamic)
-    if (plan.creates.length + plan.edits.length + plan.deletes.length === 0) return 'ok'
+    if (plan.creates.length + plan.edits.length + plan.deletes.length === 0) {
+      // Content-complete: the guild has its agent shortcuts, so the global
+      // fallback for them is no longer needed.
+      agentShortcutFallbackGuilds.delete(guild.id)
+      return 'ok'
+    }
     // Deletes first: free, and a create past Discord's 100 commands fails.
     for (const commandId of plan.deletes) {
       const outcome = await deleteGuildCommand(apiBase, token, appId, guild.id, commandId)
@@ -848,9 +864,19 @@ export function registerSlashCommands(
       return 'failed'
     }
     if (created < plan.creates.length) {
+      // The budget stopped the creates: an agent shortcut among the ones
+      // still missing (not in live, not landed this pass) leaves the guild
+      // without any way to pick that agent, so the global fallback must
+      // include it until the guild's own list is complete again.
+      const landed = new Set(plan.creates.slice(0, created).map((body) => body.name))
+      if (plan.creates.some((body) => body.name.endsWith('-agent') && !landed.has(body.name))) {
+        agentShortcutFallbackGuilds.set(guild.id, true)
+      }
       logger.warn(`daily create budget exhausted: created ${created}/${plan.creates.length} commands in ${guild.id}; continuing next pass`)
       return created > 0 ? 'progress' : 'failed'
     }
+    // All creates landed: the guild has its agent shortcuts again.
+    agentShortcutFallbackGuilds.delete(guild.id)
     logger.info(`registered ${built.commands.length} commands in guild ${guild.id} (${created} created, ${plan.edits.length} edited, ${plan.deletes.length} deleted)`)
     return 'ok'
   }
@@ -1005,18 +1031,38 @@ export function registerSlashCommands(
           // bucket across guilds (2 per 30s observed), and parallel writes
           // just 429 each other into minute-long retry cycles.
           let failed = false
-          // Global essentials: separate daily budget, works while guild budget is blocked.
-          if (globalCommands) {
-            const globalBuilt = buildGlobalEssentials({
+          // The globals carry the agent shortcuts only while a guild misses
+          // its own (the budget fallback), so the flag is the state the last
+          // pass left; the re-check after the guild loop covers a flip in
+          // this one.
+          const buildGlobals = () =>
+            buildGlobalEssentials({
               fixed: registry.definitions,
               catalog: read,
               agentShortcutFilter: AGENT_SHORTCUT_FILTER || undefined,
+              includeAgentShortcuts: agentShortcutFallbackGuilds.size > 0,
             })
-            if ((await registerGlobals(globalBuilt)) === 'failed') failed = true
+          // Global essentials: separate daily budget, works while guild budget is blocked.
+          if (globalCommands) {
+            if ((await registerGlobals(buildGlobals())) === 'failed') failed = true
           }
           for (const guild of [...discord.guilds.cache.values()]) {
             const result = await registerGuild(guild, built)
             if (result !== 'ok') failed = true
+          }
+          // Guilds that left since their block do not need the fallback either.
+          for (const guildId of [...agentShortcutFallbackGuilds.keys()]) {
+            if (!discord.guilds.cache.has(guildId)) agentShortcutFallbackGuilds.delete(guildId)
+          }
+          // A block this pass may have added the shortcuts to the globals (a
+          // guild lost its own) or a recovered guild may have removed them:
+          // register right away so neither waits out the pass backoff (up to
+          // 6h). An unchanged signature skips the call.
+          if (globalCommands) {
+            const rebuilt = buildGlobals()
+            if (globalRegistered !== JSON.stringify(rebuilt.commands)) {
+              if ((await registerGlobals(rebuilt)) === 'failed') failed = true
+            }
           }
           if (failed) {
             // Retry without waiting for a catalog event: a PUT that just 429'd
