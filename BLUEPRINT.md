@@ -9,12 +9,20 @@ discord_channel: https://discord.com/channels/1486966847810043924/15613364807214
 ## Where it stands
 
 - Discord orchestrator for OpenCode: each project channel maps to a repo directory, each thread to a coding session; bot and CLI live under `kimaki/`.
-- Local fork on branch kimaki-1.0-port; merged upstream/main through kimaki 1.7.1 (2026-11-21), and the fork now carries a port of upstream 1088155f (shipped upstream as kimaki 1.8.0): guild slash-command registration is diff-based — GET the guild's live command list (free), deletes → PATCH edits (unbudgeted) → POST creates (capped by Discord's daily 200/day create budget, stop at the first 30034, landed creates count as trickle progress). Discord is the source of truth; the persisted signature cache, bulk-overwrite PUT and degraded trickle from the Nov-22 fix are gone. Unchanged catalogs send zero writes; DELETE 404/10063 counts as success.
+- Local fork on branch kimaki-1.0-port; merged upstream/main through kimaki 1.7.1 (2026-11-21), and the fork now carries a port of upstream 1088155f (shipped upstream as kimaki 1.8.0): guild slash-command registration is diff-based — GET the guild's live command list (free), deletes → PATCH edits (unbudgeted) → POST creates (capped by Discord's daily 200/day create budget, stop at the first 30034, landed creates count as trickle progress). Discord is the source of truth; the persisted signature cache, bulk-overwrite PUT and degraded trickle from the Nov-22 fix are gone. Unchanged catalogs send zero writes; DELETE 404/10063 counts as success. Agent orchestrator shortcuts are guild-only while guild registration is healthy; only a daily create-budget block (30034) adds them to the global command set as a fallback, removed again once the guild recovers — so `/<agent>-agent` appears once in the picker, not twice.
 - When the create budget is saturated, registration backs off on an hourly ladder (1h doubling to 6h, never reset while blocked; sub-hour retry_after values ignored; a catalog change wakes it for one extra probe). The budget wedge itself looks like a Discord-side stuck counter (discord/discord-api-docs#6188): blocked >24h with zero creates while retry_after oscillated 30–430s.
 - Local features kept: parakeet ASR (`asr-service/`), failed-voice background retry, coordinator off by default, `--default-agent`, `--notify-only`/`--echo-plain`, `KIMAKI_PROJECTS_DIR`. Agent selection retries the cold agent catalog (up to 5 attempts, 200ms apart) so `/<agent>-agent` works on the first prompt — re-applied 2026-11-29 after the 11-09 upstream merge silently dropped it.
 - Adopted from upstream in the 1.7.1 merge: voice Retry button, `--sort-channels`, subtext-only status lines, opencode-fallback 0.3.0, `/mcp` slash command. OpenCode binary at 2.3.2; the running `serve --service` restarted after the 2.3.2 install, so it runs it.
 
 ## Log
+
+### 2026-11-29 — De-duplicated orchestrator agent slash commands in the Discord picker
+
+User report: every `/<agent>-agent` shortcut showed twice in Discord's command picker; verification over Discord REST showed each was registered once globally and once per guild by design (globals served as a fallback while guild registration is healthy), but visibly duplicated. Fixed in commit 7311b07d (pushed to origin/kimaki-1.0-port; analytic PASS and deep-pass APPROVE with only cosmetic notes): orchestrator agent shortcuts are now guild-only while guilds are healthy; when a guild's daily create budget (30034) blocks their registration they are added to the global command set as a fallback and removed once the guild recovers, with signature-diff-guarded re-registration so flips are instant and no-ops are free. Gateway mode stays inert; 16 slash-command tests pass and the tsc build passes.
+
+Next: after the next bot restart, confirm the picker shows each `/<agent>-agent` once and the global fallback drops out when guild registration recovers.
+
+https://discord.com/channels/1486966847810043924/1576488665247518882
 
 ### 2026-11-29 — Restored agent-selection cold-catalog retry lost in the 11-09 merge
 
