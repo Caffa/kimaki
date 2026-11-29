@@ -2,7 +2,7 @@
 title: Kimaki v2
 one_liner: A collaborative agent orchestrator that runs OpenCode inside Discord — this repo is the local 1.0 port, tracking upstream remorses/kimaki.
 status: active
-updated: 2026-11-25
+updated: 2026-11-29
 discord_channel: https://discord.com/channels/1486966847810043924/1561336480721412188
 ---
 
@@ -11,10 +11,18 @@ discord_channel: https://discord.com/channels/1486966847810043924/15613364807214
 - Discord orchestrator for OpenCode: each project channel maps to a repo directory, each thread to a coding session; bot and CLI live under `kimaki/`.
 - Local fork on branch kimaki-1.0-port; merged upstream/main through kimaki 1.7.1 (2026-11-21), and the fork now carries a port of upstream 1088155f (shipped upstream as kimaki 1.8.0): guild slash-command registration is diff-based — GET the guild's live command list (free), deletes → PATCH edits (unbudgeted) → POST creates (capped by Discord's daily 200/day create budget, stop at the first 30034, landed creates count as trickle progress). Discord is the source of truth; the persisted signature cache, bulk-overwrite PUT and degraded trickle from the Nov-22 fix are gone. Unchanged catalogs send zero writes; DELETE 404/10063 counts as success.
 - When the create budget is saturated, registration backs off on an hourly ladder (1h doubling to 6h, never reset while blocked; sub-hour retry_after values ignored; a catalog change wakes it for one extra probe). The budget wedge itself looks like a Discord-side stuck counter (discord/discord-api-docs#6188): blocked >24h with zero creates while retry_after oscillated 30–430s.
-- Local features kept: parakeet ASR (`asr-service/`), failed-voice background retry, coordinator off by default, `--default-agent`, `--notify-only`/`--echo-plain`, `KIMAKI_PROJECTS_DIR`.
+- Local features kept: parakeet ASR (`asr-service/`), failed-voice background retry, coordinator off by default, `--default-agent`, `--notify-only`/`--echo-plain`, `KIMAKI_PROJECTS_DIR`. Agent selection retries the cold agent catalog (up to 5 attempts, 200ms apart) so `/<agent>-agent` works on the first prompt — re-applied 2026-11-29 after the 11-09 upstream merge silently dropped it.
 - Adopted from upstream in the 1.7.1 merge: voice Retry button, `--sort-channels`, subtext-only status lines, opencode-fallback 0.3.0, `/mcp` slash command. OpenCode binary at 2.3.2; the running `serve --service` restarted after the 2.3.2 install, so it runs it.
 
 ## Log
+
+### 2026-11-29 — Restored agent-selection cold-catalog retry lost in the 11-09 merge
+
+Re-applied the agent-selection retry (commit 3be003b5, pushed): if OpenCode's `agent.list` answers before plugin/markdown agents register on a cold or evicted location (anomalyco/opencode#51282), agent selection now retries the catalog up to 5 attempts 200ms apart instead of failing the first `/agent` pick with "Agent X is not available in this project". The fix was originally added Nov 4 (commits afd99633 + 7a7181fb) and was silently reverted by upstream merge fd2c6e92 (the 11-09 merge); the retry is now back in `kimaki/src/sessions.ts`, re-applied byte-identically and adapted to the current agentAndModel threading, with its unit test `kimaki/src/agent-selection.test.ts` (4 tests) and changeset `retry-agent-selection-cold-catalog.md` back in place. A provided agent list containing the target still short-circuits with no extra round-trips, and the refreshed catalog reaches the instructions entry.
+
+Next: watch the next cold-start agent pick for no "not available in this project" failure.
+
+https://discord.com/channels/1486966847810043924/1576490635131752540
 
 ### 2026-11-25 — Diff-based slash-command registration and budget backoff ladder
 
