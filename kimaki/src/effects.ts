@@ -25,7 +25,7 @@ import {
   type SendableChannels,
 } from 'discord.js'
 
-import { DISCORD_MEDIA_URL, embedFlags, formatFooter, SILENT_MESSAGE_FLAGS, type UiMessage } from './format-parts.ts'
+import { DISCORD_MEDIA_URL, embedFlags, formatFooter, SILENT_MESSAGE_FLAGS, type ModelRef, type UiMessage } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import { echoPayloads } from './queue.ts'
 import { markdownPayloads, segmentPayloads, type DiscordPayload } from './markdown/components.ts'
@@ -36,6 +36,7 @@ import type { Effect, UploadFile } from './thread-reducer.ts'
 const logger = createLogger('EFFECTS')
 
 const TYPING_REFRESH_MS = 7_000
+const FOOTER_MODEL_TIMEOUT_MS = 2_000
 const execFileAsync = promisify(execFile)
 
 async function gitBranch(directory: string): Promise<string | null> {
@@ -65,21 +66,26 @@ function defaultBranch(directory: string): Promise<string | null> {
 
 // Project folder and default agent of a channel, read when a footer is posted. null: not a project channel.
 export type FooterDefaults = (channelId: string) => Promise<Error | null | { projectDirectory: string; defaultAgent: string | null }>
+type FooterModelLimit = (input: { directory: string; model: ModelRef; signal: AbortSignal }) => Promise<Error | number | null>
 
-async function footerText({ effect, footerDefaults }: { effect: Extract<Effect, { type: 'footer' }>; footerDefaults: FooterDefaults }): Promise<string> {
-  const { channelId, directory, durationMs, contextPercent, model, agent } = effect
-  const [branch, mainBranch, defaults] = await Promise.all([gitBranch(directory), defaultBranch(directory), footerDefaults(channelId)])
+async function footerText({ effect, footerDefaults, footerModelLimit }: { effect: Extract<Effect, { type: 'footer' }>; footerDefaults: FooterDefaults; footerModelLimit: FooterModelLimit }): Promise<string> {
+  const { channelId, directory, model, contextTokens, contextLimit } = effect
+  // An earlier catalog read may have failed or missed the model that ran this turn.
+  const [branch, mainBranch, defaults, limit] = await Promise.all([
+    gitBranch(directory),
+    defaultBranch(directory),
+    footerDefaults(channelId),
+    contextTokens > 0 && contextLimit === null ? footerModelLimit({ directory, model, signal: AbortSignal.timeout(FOOTER_MODEL_TIMEOUT_MS) }) : contextLimit,
+  ])
   if (defaults instanceof Error) logger.warn(`footer defaults of channel ${channelId} failed`, defaults)
+  if (limit instanceof Error) logger.warn(`footer model limit for ${model.providerID}/${model.id} failed`, limit)
   const known = defaults instanceof Error ? null : defaults
   return formatFooter({
-    directory,
+    ...effect,
+    contextLimit: limit instanceof Error ? null : limit,
     projectDirectory: known?.projectDirectory ?? null,
     branch,
     defaultBranch: mainBranch,
-    durationMs,
-    contextPercent,
-    model,
-    agent,
     defaultAgent: known?.defaultAgent ?? null,
   })
 }
@@ -116,7 +122,9 @@ function uploadBatches(files: readonly UploadFile[]): UploadFile[][] {
   const batches: Array<{ files: UploadFile[]; bytes: number }> = []
   for (const file of files) {
     const last = batches.at(-1)
-    if (last && last.files.length < MAX_FILES_PER_MESSAGE && last.bytes + file.size <= MAX_UPLOAD_REQUEST_BYTES) {
+    // audio goes alone in a plain message, see isAudio
+    const joinable = last && !isAudio(file.name) && !isAudio(last.files[0]!.name)
+    if (joinable && last.files.length < MAX_FILES_PER_MESSAGE && last.bytes + file.size <= MAX_UPLOAD_REQUEST_BYTES) {
       last.files.push(file)
       last.bytes += file.size
     } else {
@@ -124,6 +132,17 @@ function uploadBatches(files: readonly UploadFile[]): UploadFile[][] {
     }
   }
   return batches.map((batch) => batch.files)
+}
+
+// Components V2 have no audio player: Media Gallery takes only images and
+// videos, and a File component shows audio as a download card. Only a plain
+// attachment gets Discord's inline player, so each audio file is sent alone
+// in a message without IS_COMPONENTS_V2.
+// https://docs.discord.com/developers/components/reference#media-gallery
+const AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac'])
+
+function isAudio(name: string): boolean {
+  return AUDIO_EXTENSIONS.has(path.extname(name).toLowerCase())
 }
 
 // Media Gallery takes images and videos; everything else is a File component.
@@ -174,7 +193,7 @@ function drop(effects: readonly Effect[]) {
 
 export type MarkViewed = (input: { sessionId: string; idle: number }) => Promise<Error | void>
 
-export function createEffectsRunner({ discord, markViewed, footerDefaults }: { discord: Client; markViewed: MarkViewed; footerDefaults: FooterDefaults }) {
+export function createEffectsRunner({ discord, markViewed, footerDefaults, footerModelLimit }: { discord: Client; markViewed: MarkViewed; footerDefaults: FooterDefaults; footerModelLimit: FooterModelLimit }) {
   const workers = new Map<string, ThreadWorker>()
   // After stop(): no more sends or typing, even from effects already queued.
   const lifecycle = { closed: false }
@@ -231,11 +250,20 @@ export function createEffectsRunner({ discord, markViewed, footerDefaults }: { d
       if (lifecycle.closed) return new DiscordError({ operation: 'upload (bot stopped)' })
       const channel = await sendableChannel(threadId)
       if (!channel) return new DiscordError({ operation: `upload to thread ${threadId}` })
+      const audio = batch.length === 1 && isAudio(batch[0]!.name) ? batch[0]! : null
+      const message = audio
+        ? {
+            ...(files.length > 1 && { content: `-# ${first}. \`${audio.name}\`` }),
+            files: [{ attachment: audio.path, name: audio.name.replace(/[^\w.-]/g, '_') || 'audio' }],
+            flags: SILENT_MESSAGE_FLAGS,
+          }
+        : uploadMessage({ files: batch, first, numbered: files.length > 1 })
       const sent = await channel
-        .send({ ...uploadMessage({ files: batch, first, numbered: files.length > 1 }), allowedMentions: { parse: [] } })
+        .send({ ...message, allowedMentions: { parse: [] } })
         .catch((cause: Error) => new DiscordError({ operation: `upload of ${batch.map((file) => file.name).join(', ')} (${cause.message})`, cause }))
       if (sent instanceof Error) return sent
-      urls.push(...mediaUrls(sent.components.map((component) => component.toJSON())))
+      if (audio) urls.push(...sent.attachments.map((attachment) => attachment.url))
+      else urls.push(...mediaUrls(sent.components.map((component) => component.toJSON())))
       first += batch.length
     }
     return urls
@@ -346,7 +374,7 @@ export function createEffectsRunner({ discord, markViewed, footerDefaults }: { d
         await runOne(threadId, effect)
         continue
       }
-      const text = effect.type === 'send' ? effect.text : await footerText({ effect, footerDefaults })
+      const text = effect.type === 'send' ? effect.text : await footerText({ effect, footerDefaults, footerModelLimit })
       const notify = effect.notify === true
       const echo = effect.type === 'send' && effect.echo === true
       const echoPlain = effect.type === 'send' && effect.echoPlain === true

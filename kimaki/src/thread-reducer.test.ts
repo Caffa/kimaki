@@ -4,7 +4,7 @@
 import type { JsonValue, V2Event } from '@opencode/client'
 import { expect, test } from 'vitest'
 
-import { emptyView, reduce, type ThreadEvent } from './thread-reducer.ts'
+import { emptyView, reduce, shellCallShown, type ThreadEvent } from './thread-reducer.ts'
 import { DEFAULT_PREFS, effectLines, loadFixture, replay, rootSessionId } from './test/replay.ts'
 
 test('text-only turn: banner, text, typing, footer with context percent', () => {
@@ -37,8 +37,11 @@ test('text-only turn: banner, text, typing, footer with context percent', () => 
       },
       {
         "agent": "build",
+        "backgroundShells": 0,
+        "backgroundTasks": 0,
         "channelId": "channel",
-        "contextPercent": 6,
+        "contextLimit": 400000,
+        "contextTokens": 25653,
         "directory": "/project",
         "durationMs": 17597,
         "model": {
@@ -233,8 +236,11 @@ test('execution failure shows the error and no footer, interrupt shows nothing',
       },
       {
         "agent": "build",
+        "backgroundShells": 0,
+        "backgroundTasks": 0,
         "channelId": "channel",
-        "contextPercent": 6,
+        "contextLimit": 400000,
+        "contextTokens": 24969,
         "directory": "/project",
         "durationMs": 1387,
         "model": {
@@ -501,6 +507,7 @@ test('snapshot marks an item promoted while disconnected as started, without an 
   expect(view.inbox[0]?.acked).toBe(true)
   const snapshot = {
     type: 'kimaki.snapshot' as const,
+    activeShellIds: [],
     at: enqueued.created,
     directory: null,
     activeSessionIds: [view.sessionId],
@@ -523,7 +530,7 @@ test('snapshot marks an item promoted while disconnected as started, without an 
   expect(reduce({ view: hydrated.view, event: snapshot, prefs: DEFAULT_PREFS }).effects).toEqual([])
 })
 
-test('execute: final metadata shows inner calls whose progress was missed, then failures', () => {
+test('execute: one line like a shell call, inner calls hidden, code error shown', () => {
   const events = loadFixture('abort.events.jsonl')
   const sessionID = rootSessionId(events)
   const view = emptyView({ sessionId: sessionID, channelId: 'channel', directory: '/project', isNew: false, coordinator: false })
@@ -554,10 +561,35 @@ test('execute: final metadata shows inner calls whose progress was missed, then 
   expect(effectLines(effects)).toMatchInlineSnapshot(`
     [
       "-# ┣ execute _Move to worktree_",
-      "-# ┣ execute.opencode.models _gpt_",
-      "-# ┣ execute.opencode.session\\_move _/wt_",
-      "-#  ⨯  execute.opencode.session\\_move _failed_",
       "-#  ⨯  execute _Error: no such directory_",
     ]
   `)
+})
+
+// Regression: `kimaki buttons` run through Code Mode `tools.shell` timed out with
+// "No running shell call observed": an inner call has its own ID (KIMAKI_TOOL_CALL), never seen in events.
+test('shellCallShown: a shell inside execute counts while it runs, with no line of its own', () => {
+  const sessionID = 'ses_root'
+  const base = { created: 1_000 }
+  const durable = <V extends number>(version: V) => ({ aggregateID: sessionID, seq: 1, version })
+  const call = { sessionID, assistantMessageID: 'msg_a', id: 'call_1' }
+  const inner = 'msg_a:call_inner'
+  const read: JsonValue = { tool: 'read', status: 'completed', input: { path: 'a.md' } }
+  const shellRow = (status: string): JsonValue => ({ tool: 'shell', status, input: { command: 'kimaki buttons', description: 'Show choices', hasSideEffect: true } })
+  const progress = (id: string, toolCalls: JsonValue[]): V2Event => ({ ...base, id, type: 'session.tool.progress', data: { ...call, metadata: { toolCalls } } })
+  const called = replay({
+    view: emptyView({ sessionId: sessionID, channelId: 'channel', directory: '/project', isNew: false, coordinator: false }),
+    events: [
+      { ...base, durable: durable(1), id: 'evt_input', type: 'session.tool.input.started', data: { ...call, name: 'execute' } },
+      { ...base, durable: durable(1), id: 'evt_called', type: 'session.tool.called', data: { ...call, executed: false, input: { code: 'x', description: 'Ask the user' } } },
+      progress('evt_read', [read]),
+    ],
+  })
+  expect(shellCallShown(called.view, inner)).toBe(false)
+  const running = replay({ view: called.view, events: [progress('evt_shell', [read, shellRow('running')])] })
+  expect(effectLines(running.effects)).toMatchInlineSnapshot(`[]`)
+  expect(shellCallShown(running.view, inner)).toBe(true)
+  expect(shellCallShown(running.view, 'msg_b:call_inner')).toBe(false)
+  const done = replay({ view: running.view, events: [progress('evt_done', [read, shellRow('completed')])] })
+  expect(shellCallShown(done.view, inner)).toBe(false)
 })

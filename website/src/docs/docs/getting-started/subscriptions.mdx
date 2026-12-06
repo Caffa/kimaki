@@ -38,7 +38,7 @@ Only the **server owner** or an **Administrator** can run `/login`. Logins are s
 | Provider | OAuth method | Notes |
 |---|---|---|
 | Anthropic | **Claude Pro/Max (browser)** or **(headless)** | Added by the `kimaki-anthropic` plugin that Kimaki installs into OpenCode. Works in the TUI too. Browser finishes by itself through the `localhost:53692` callback. Headless is for a browser on another machine: paste the URL of the last page. Use headless from Discord when the bot runs on another computer. |
-| OpenAI | **ChatGPT Pro/Plus** | Built into OpenCode. |
+| OpenAI | **Sign in with ChatGPT** | Built into OpenCode. The browser returns to a `127.0.0.1` page on the OpenCode computer. On another device that page fails to load: copy its URL and click **Paste redirect URL**. The **Codex (legacy)** methods still work. |
 
 After the login, pick the model with [`/model`](../getting-started/model-switching).
 
@@ -59,6 +59,20 @@ When the bot starts and sees this entry, it removes its own `plugins/kimaki-anth
 ## Several accounts per provider
 
 OpenCode can keep **several saved logins** for one provider. Run `/login` again to add another one. To switch, run `/login`, pick the provider, and choose **Activate &lt;label&gt;**.
+
+Run `/accounts` to see every saved OAuth login, which one is active, and its state. The reply is only visible to you:
+
+```
+**OpenAI**
+- OpenAI 2 ⋅ you@example.com ⋅ plus ⋅ **active**
+- OpenAI ⋅ email unknown, same user as OpenAI 3 ⋅ usage limit until 20:15
+- OpenAI 3 ⋅ email unknown, same user as OpenAI
+**Anthropic**
+- Anthropic 4 ⋅ you@example.com ⋅ claude_max ⋅ **active**
+- Anthropic 2 ⋅ email unknown ⋅ token expired 3 days ago
+```
+
+"Sign in with ChatGPT" tokens carry no email, so Kimaki shows which logins belong to the same user instead. Blocks come from `@kimaki/plugin-fallback` when it is loaded.
 
 Kimaki does **not** rotate accounts by itself when one hits a rate limit. For automatic rotation across accounts and models, add the `@kimaki/plugin-fallback` OpenCode plugin:
 

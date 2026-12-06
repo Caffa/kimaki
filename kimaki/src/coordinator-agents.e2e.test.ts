@@ -21,6 +21,7 @@ import {
   tempDataDir,
   textParts,
   voiceUrl,
+  waitFor,
   waitForBotMessageContaining,
   waitForFooter,
   warmUp,
@@ -125,7 +126,6 @@ test('a spoken agent starts a thread with that agent; the coordinator keeps its 
 
 test('kimaki send --agent --model to the coordinator keeps its agent and model', async () => {
   const { discord, channelId } = twin
-  const footers = (await discord.channel(channelId).getMessages()).filter(isFooter).length
   const root = bot.store.getState().roots[channelId]!
   const sent = await send(bot, { sessionId: root, prompt: 'Done worker-note-marker', agent: 'thinker', model: 'deterministic-provider/deterministic-thinker' })
   if (sent instanceof Error) throw sent
@@ -133,7 +133,15 @@ test('kimaki send --agent --model to the coordinator keeps its agent and model',
   // IDLE posts nothing; the next coordinator turn still runs on the default agent and model.
   await (await server.client()).session.wait({ sessionID: root })
   await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'Again hello-marker' })
-  await waitForFooter({ discord, threadId: channelId, count: footers + 1 })
+  // The footer count alone can pass while the reply text is still in flight (a stale base or a
+  // reordered read): wait until the channel's last message is the reply's footer.
+  await waitFor({
+    label: 'hello reply footer',
+    check: async () => {
+      const messages = await discord.channel(channelId).getMessages()
+      return (messages.length > 0 && isFooter(messages.at(-1)!)) || null
+    },
+  })
   const text = await discord.channel(channelId).text()
   expect(text.slice(text.lastIndexOf('Done worker-note-marker'))).toMatchInlineSnapshot(`
     "Done worker-note-marker

@@ -33,3 +33,5 @@ betterstack
 # local parakeet ASR service
 asr-service/.venv/
 asr-service/__pycache__/
+# files users upload to kimaki sessions
+/uploads

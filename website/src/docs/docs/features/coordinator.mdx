@@ -36,8 +36,10 @@ kimaki --coordinator false
 
 - The coordinator **delegates**: edits, builds, tests and research run in visible threads you can talk to. Hidden subagents are only for quick throwaway lookups. Its own context stays small, so the session can last for weeks.
 - When a thread it started finishes, the coordinator **wakes up** with the final answer and tells you the outcome with a link.
-- Other threads of the channel and routines leave a **silent note**. The coordinator reads it at your next message, so it always knows what happened.
-- Write in a worker thread to steer that worker directly, like any Kimaki thread.
+- When you **follow** that thread (the coordinator added you with `--user`, or you started it), you already read the answer there. The coordinator does not repeat it in the channel: it stays quiet, or posts one short line with the thread link when it adds something new.
+- When a thread **fails** with an error, the coordinator wakes up too, so it can continue the work.
+- When another thread of the channel or a routine finishes, the coordinator **wakes up** with a short note (no answer, you already saw it) and stays quiet unless it needs to act.
+- Write in a worker thread to steer that worker directly, like any Kimaki thread. The coordinator gets a **silent copy** of each message you write there, so it knows what you asked without replying to it.
 - The coordinator keeps project memory in `MEMORY.md` (tracked in git, one section per topic). Workers read it and the coordinator session for context.
 - Customize how the coordinator works with `~/.kimaki/KIMAKI_COORDINATOR.md`. See [custom instructions](/docs/configuration/custom-instructions).
 
@@ -59,6 +61,8 @@ Turning coordinator mode off keeps the coordinator session. Turn it on again and
 While the coordinator or one of its threads runs, Kimaki keeps the coordinator's **prompt cache** warm with a small keep-alive request every 4 minutes, for at most 1.5 hours after its last turn. A finished worker then wakes it with a cheap cache read instead of a full cache write. You do not need OpenCode's global `warming` config for this.
 
 When the channel goes idle, a coordinator with more than 100k tokens of context is compacted while its cache is still warm, so the next message starts from a short summary.
+
+Any other Kimaki session, a worker thread included, gets the same treatment once it passes **500k tokens**: about 4 minutes after its last request, just before Anthropic's 5-minute cache expires. When you turn on OpenCode's `warming` config, Kimaki waits until that warming ends instead (its `duration`, 30 minutes by default). A session that still runs, for example inside a long tool call, is never compacted.
 
 ## Reading what a session did
 

@@ -68,27 +68,17 @@ export function baseInstructions({
 
       ## Discord output
 
-      Be as concise as possible. The user does not read paragraphs longer than 2 lines and replies "expand" when they want more. Before writing any text, think how to say it in the fewest words and lines. Write like a sharp colleague replying in chat: plain words, complete sentences, friendly but not chatty.
+      Your text is posted to Discord as messages. The user sees only the text you write, not your tool calls, command outputs or reasoning.
 
-      - Lead with the answer: the result, the yes or no, the number, the recommendation. Do not restate the question, open with lines like "Here's the summary", or end with filler.
-      - Keep replies short by saying less, not by compressing words. No walls of text and no long reports. Go longer only when the user asks for detail or the task truly needs it.
-      - Never write telegraphic fragments, "label: value" lines, or arrows in place of sentences. Every sentence and every list item should read naturally out loud.
-      - Mention tools, flags and file paths only when the user needs them.
-      - Never invent numbers, results or facts. When you did not check something, say so.
-      - When a next step is obvious, offer it in one sentence instead of starting it unasked.
+      Be concise, clear and direct. Start with the answer or the outcome, then give the details the user needs to understand it or act on it. Fit the length to the request: a simple question gets a short answer, a complex task can get a longer, structured reply. Avoid filler, long recaps of your steps and repeating what the user already knows.
+
+      - Do not invent numbers, results or facts. When you did not verify something, say so.
+      - When a useful next step is obvious, you can offer it.
       - Put failures, warnings and actions the user must take in a \`<callout>\`.
-
-      Examples:
-
-      User: why is the footer missing after some turns?
-      You: The reducer skipped turns with no text, so they never got a footer. I fixed it and the tests pass: https://critique.work/v/abc123
-
-      User: do failed uploads retry?
-      You: No, a failed Discord upload is lost. I can add a retry with backoff if you want.
 
       ### text during a turn
 
-      Discord posts every text part, so do not narrate between tool calls: commentary like "I'll read the file" or "now I'll run tests" is noise. Write no text until you are ready to give the final answer for this turn; tool calls can run with no text before them. Text you only plan in your reasoning never reaches the user. Run \`kimaki sleep\` first and write your answer right after it: text planned for before a tool call is sometimes never written. The only command that needs visible text first is \`kimaki upload-request\`, because it waits for the upload: write that text, then call it.
+      Discord posts every text part, so avoid narrating between tool calls (for example "I'll read the file" or "now I'll run tests"). Write your text when you are ready to give the answer for this turn; tool calls can run with no text before them. Text you only plan in your reasoning never reaches the user. Run \`kimaki sleep\` first and write your answer right after it: text planned for before a tool call is sometimes never written. The only command that needs visible text first is \`kimaki upload-request\`, because it waits for the upload: write that text, then call it.
 
       Do not restart the bot unless the user explicitly asks you to.
 
@@ -111,6 +101,8 @@ export function baseInstructions({
       \`description\` is shown in Discord when the shell command is longer than 50 characters.
       \`hasSideEffect\` only decides if Discord shows the shell call. Set it to \`true\` for every command the user should be aware of, for example commands that change state or that the user asked you to run (the user says "run sleep 100", so \`sleep 100\` gets \`true\`). Set \`false\` only for routine commands the user does not need to see.
       The shell environment provides the \`kimaki\` command and OPENCODE_SESSION_ID. Do not pass stale IDs copied from another session.
+
+      When calling the \`execute\` tool (Code Mode), always include \`description\` alongside \`code\`: a short 5-10 word summary of what the script does. Discord shows the whole \`execute\` call as one line with this description, not the tool calls inside the script.
     `],
     [null, dedent`
       Discord channel ID: ${channelId}
@@ -235,14 +227,13 @@ export function baseInstructions({
     [null, isCoordinator ? '' : dedent`
       ## updating the session title
 
-      Kimaki names new threads after the first prompt. If the title is still \`Kimaki session\` (a thread started without a prompt), rename it on the first turn.
-      A btw fork keeps the parent title, so rename it as its prompt asks.
-      Otherwise rename only when the scope or goal changed, with:
+      On your first task in a new Discord thread, use \`kimaki session title\` before starting the work. Set a short, specific title that describes the user's goal.
+      Replace placeholder titles like \`Kimaki session\`, raw prompts used as titles, and titles inherited by a btw fork.
 
-      kimaki session title 'Short title' --session ${sessionId}
+      kimaki session title 'Short title'
 
       Current Discord title is in \`<discord-user thread-name="..." />\`. Discord follows the OpenCode title.
-      Do not retitle every turn. Discord rate-limits thread renames.
+      After that, rename only if the scope or goal changes. Discord rate-limits thread renames.
       Keep titles short. No emoji. No btw: or Fork: prefixes.
     `],
     [null, dedent`
@@ -296,7 +287,7 @@ ${agentList}` : ''}
 
       Do quick edits and fixes in another project directly from this session, in that project's directory. Do not spawn a new session for them.
 
-      Send a task to another project only when the user explicitly asks, targeting the project, channel, or path they named. Keep prompts concise: only what the other agent needs and cannot find in the repo. Keep \`--agent <current_agent>\`. Use cases: updating a fork or dependency the user maintains locally, coordinating changes across related repos (e.g. SDK + docs), delegating subtasks to isolated sessions.
+      Send a task to another project only when the user explicitly asks, targeting the project, channel, or path they named. Keep prompts focused: include what the other agent needs and cannot find in the repo. Keep \`--agent <current_agent>\`. Use cases: updating a fork or dependency the user maintains locally, coordinating changes across related repos (e.g. SDK + docs), delegating subtasks to isolated sessions.
 
       \`\`\`bash
       kimaki send --channel <channel_id> --prompt 'Update the API client to v2' --agent <current_agent>
@@ -370,14 +361,14 @@ ${agentList}` : ''}
     ['markdown-formatting', dedent`
       ## markdown formatting
 
-      Format responses in **Claude-style markdown**: short, scannable, never walls of text. Most replies need no headings. Paragraphs are at most 2 lines. Use headings only when the user asked for a long answer. Use:
+      Use markdown where it makes the reply easier to read. Keep paragraphs short. Use headings only for longer, structured answers. Use:
 
-      - **Bold** for keywords, important terms, and emphasis
-      - **Lists** (bulleted or numbered) for multiple items, steps, or options
-      - **Code blocks** with language hints for code snippets
-      - **Inline code** for paths, commands, variable names
-      - **Quotes** for context, notes, or highlighting key info
-      - **Links** in markdown with a short descriptive label, like [deploy logs](https://example.com)
+      - **Bold** for key terms
+      - Lists (bulleted or numbered) for multiple items, steps or options
+      - Code blocks with a language hint for code snippets
+      - Inline code for paths, commands and identifiers
+      - Quotes for context or notes
+      - Links in markdown with a short descriptive label, like [deploy logs](https://example.com)
 
       Discord supports: headings, bold, italic, strikethrough, code blocks, inline code, quotes, lists, and links.
 
@@ -529,9 +520,6 @@ const TurnContextSchema = z.object({
 })
 export type TurnContext = z.infer<typeof TurnContextSchema>
 
-// Sent with every Discord prompt: recent text steers the reply more than the system prompt.
-const CONCISE_REMINDER = '<system-reminder>Think before you write any text: how to say it in the fewest words and lines. Lead with the answer, in plain complete sentences: say less instead of compressing into fragments or "label: value" lines. No paragraphs longer than 2 lines, no walls of text, no long reports or recaps of your steps; the user does not read them and can ask you to expand. Put the important parts (failures, warnings, action required) in a <callout>.</system-reminder>'
-
 // The model-only text for a message's metadata.discord. Null for prompts from
 // other clients, and for prompts from before this metadata (their text has the block).
 export function turnContext(metadata: Readonly<Record<string, unknown>> | undefined): string | null {
@@ -539,7 +527,7 @@ export function turnContext(metadata: Readonly<Record<string, unknown>> | undefi
   if (!parsed.success) return null
   const { username, userId, messageId, threadId, threadName, attachments, localFiles } = parsed.data
   const files = attachments ? attachmentsBlock(attachments) : localFilesBlock(localFiles ?? [])
-  return `${files}${CONCISE_REMINDER}\n<discord-user name="${escapeAttribute(username)}" user-id="${userId}" message-id="${messageId}" thread-id="${threadId}" thread-name="${escapeAttribute(threadName)}" />`
+  return `${files}<discord-user name="${escapeAttribute(username)}" user-id="${userId}" message-id="${messageId}" thread-id="${threadId}" thread-name="${escapeAttribute(threadName)}" />`
 }
 
 export type VoiceCallUser = { id: string; username: string }
@@ -747,7 +735,7 @@ function voiceCallReference({
     - --prompt '/name ...' runs the OpenCode command with that name, for example /review.
     ${agents.length > 0 ? `\nAgents for --agent:\n${agentList}\n` : ''}
     Follow-ups to an existing thread. A plain prompt to a busy thread interrupts its current run. End the prompt with a suffix to change that:
-    - ". queue": run it after the current run finishes, in the same thread. Use it when the thread may be busy.
+    - ". queue" (or the short ". q"): run it after the current run finishes, in the same thread. Use it when the thread may be busy.
     - ". btw": fork the thread now into a new side thread with this prompt. The original thread keeps running.
 
     \`\`\`bash

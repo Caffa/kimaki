@@ -268,7 +268,7 @@ test('CLI help documents the supported P7 commands', async () => {
         -d, --project <path>            Project directory of the new thread
         --thread <id>                   Continue this thread (ID or URL)
         -s, --session <id>              Continue this session: session ID, thread ID or thread URL
-        -p, --prompt <text>             Prompt; thread suffixes . queue and . btw are supported (required)
+        -p, --prompt <text>             Prompt; thread suffixes . queue (. q) and . btw are supported (required)
         -f, --file <path>               Attach a local file (repeatable)
         -n, --name <text>               Thread name
         --agent <name>                  Agent ID
@@ -446,6 +446,8 @@ test('CLI help documents the supported P7 commands', async () => {
       --no-analytics                Disable anonymous usage analytics (same as KIMAKI_STRADA_ENABLED=0)
       --coordinator [enabled]       Channel messages go to one long coordinator session that starts threads for the work. "true" turns it on; default off, threads are created per message (/toggle-coordinator sets one channel) (default: false)
       --sort-channels               Sort the channels of this machine's category by the last user message or interaction, latest first
+      --global-commands             Register essential slash commands globally (default: on with direct Discord, off through gateway-proxy)
+      --no-global-commands          Do not register global slash commands (gateway-proxy rejects them)
       --no-autostart                Do not open a terminal with the bot when OpenCode starts (for bots run by launchd, systemd or pm2)
       --if-not-running              Start only if no bot runs; never stop the running one (used by autostart)
       -h, --help                    Display this message

@@ -35,18 +35,19 @@ import {
   type PromptFile,
 } from './bot.ts'
 import { switchModel } from './commands/preference-commands.ts'
+import { noteThreadPrompt } from './coordinator.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { formatError, NOTIFY_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import type { SendInput } from './lock-routes.ts'
-import { discordMessageId, formatEcho } from './queue.ts'
+import { discordMessageId, formatEcho, queuedItems } from './queue.ts'
 import { noAnswerError, parseRemoteResult, remoteEnvelope, promptFilePath, REMOTE_TIMEOUT_MS, type RemoteResult } from './remote-send.ts'
 import { parseTextMessage, type Route } from './routes.ts'
 import { allMessages } from './session-events.ts'
-import { ensureSessionMarker, forkBtw, startSession, switchAgent, conversationProject } from './sessions.ts'
+import { addFollowers, ensureSessionMarker, forkBtw, startSession, switchAgent, conversationProject } from './sessions.ts'
 import { cancelSleep } from './sleeps.ts'
 import type { ScheduledRun } from './system-prompt.ts'
-import { attachmentsBlock, type PromptAttachment, type TurnContext } from './system-prompt.ts'
+import { attachmentsBlock, stripTurnContext, type PromptAttachment, type TurnContext } from './system-prompt.ts'
 import { isBusy, type UploadFile } from './thread-reducer.ts'
 import { resolveWorkingDirectory } from './worktrees.ts'
 
@@ -61,6 +62,18 @@ export type Sender = {
   sessionId?: string
   // `kimaki send --wait`: until this time (epoch ms) the sender waits for the result itself, so a run that ends before it sends no note.
   waitUntil?: number
+}
+
+// Long enough for almost every prompt, short enough that a pasted log stays readable.
+const LOGGED_PROMPT_CHARS = 4000
+
+// Logs every input before anything can fail, so a prompt of a session that
+// never started can be copied back from kimaki.log. JSON keeps it on one line.
+export function logPrompt({ route, author, target, files = [] }: { route: Route; author: Author; target: string; files?: readonly PromptFile[] }) {
+  const text = routeText(route)
+  const cut = text.length > LOGGED_PROMPT_CHARS ? `${text.slice(0, LOGGED_PROMPT_CHARS)}... (${text.length - LOGGED_PROMPT_CHARS} more chars)` : text
+  const attached = files.length > 0 ? `, files: ${files.map((file) => file.name).join(', ')}` : ''
+  logger.log(`${route.kind} from ${author.username} in ${target}${attached}: ${JSON.stringify(cut)}`)
 }
 
 // Prompt IDs map a Discord message to its inbox item without stored state (spec 9.2.2).
@@ -195,22 +208,26 @@ export async function cancelQueuedPrompt(bot: Bot, { threadId, inboxID }: { thre
   if (result instanceof Error) return result
 }
 
-// Cancels queued items: one by 1-based position, or all of them.
+// Cancels queued items: one by 1-based position, or all of them. Returns the text of each
+// removed prompt, so the caller can show what is gone.
 export async function clearQueue(
   bot: Bot,
   { threadId, position }: { threadId: string; position?: number | null },
-): Promise<OpenCodeUnavailableError | OpenCodeError | { cleared: number }> {
+): Promise<OpenCodeUnavailableError | OpenCodeError | { cleared: string[] }> {
   const sessionId = rootSession(bot, threadId)
   if (sessionId instanceof Error) return sessionId
   const inbox = await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID: sessionId }))
   if (inbox instanceof Error) return inbox
-  const queued = inbox.filter((item) => item.type === 'user' && item.delivery === 'queue')
+  const queued = inbox.flatMap((item) => (item.type === 'user' && item.delivery === 'queue' ? [item] : []))
   const targets = position ? queued.slice(position - 1, position) : queued
+  // Read before cancelling: the view has the text as the thread showed it (a queued command by its typed name).
+  const view = bot.store.getState().threads[threadId]
+  const shown = new Map(view ? queuedItems(view).map((item) => [item.inboxID, item.text]) : [])
   for (const item of targets) {
     const result = await cancelQueuedPrompt(bot, { threadId, inboxID: item.id })
     if (result instanceof Error) return result
   }
-  return { cleared: targets.length }
+  return { cleared: targets.map((item) => shown.get(item.id) ?? stripTurnContext(item.payload.text)) }
 }
 
 // /abort: stop the run, drop the queue, cancel pending questions and permissions.
@@ -242,13 +259,15 @@ export async function requeueEdited(
   if (cancelled instanceof Error) return cancelled
   const text = route?.kind === 'queue' || route?.kind === 'steer' ? route.text : files.length > 0 ? '' : null
   if (text === null) return
+  const author = { id: message.author.id, username: message.author.username }
+  logPrompt({ route: { kind: 'queue', text }, author, target: `edited message in ${message.channelId}`, files })
   const thread = message.channel.isThread() ? message.channel : null
   return prompt(bot, {
     sessionId,
     threadId: message.channelId,
     threadName: thread?.name ?? '',
     text,
-    author: { id: message.author.id, username: message.author.username },
+    author,
     messageId: message.id,
     delivery: 'queue',
     files,
@@ -412,6 +431,10 @@ export async function dispatch(
     parentSessionId?: string
   },
 ) {
+  // forkBtw and startSession log their own input.
+  if (route.kind !== 'btw' && route.kind !== 'new-session') {
+    logPrompt({ route, author, target: `${conversation.isThread() ? 'thread' : 'coordinator'} ${conversation.id}`, files })
+  }
   const sessionId = rootSession(bot, conversation.id)
   if (sessionId instanceof Error) return sessionId
   // New input supersedes a pending `kimaki sleep` of this session.
@@ -426,6 +449,10 @@ export async function dispatch(
     userId: author.id,
   })
   if (marked instanceof Error) return marked
+  // A person wrote in a worker thread: its coordinator learns about it now, without waking (the run's end wakes it).
+  if (!sender && conversation.isThread() && route.kind !== 'new-session') {
+    void noteThreadPrompt(bot, { sessionId, threadId: conversation.id, threadName: conversation.name, text: routeText(route), username: author.username, kind: route.kind })
+  }
   switch (route.kind) {
     case 'btw':
       return forkBtw(bot, { source: conversation, text: route.text, author, messageId, files, agent: route.agent, parentSessionId, sender })
@@ -617,6 +644,10 @@ export async function send(
       return !project && !localOnly ? remoteSend(bot, input) : new ConfigError({ reason: 'No local session for this thread' })
     }
     addMembers(thread, userIds)
+    if (thread.isThread() && userIds.length > 0) {
+      const followed = await addFollowers(bot, { sessionId, userIds })
+      if (followed instanceof Error) logger.warn(`followers of ${sessionId}`, followed)
+    }
     const explicit = input.model ? parseModel(input.model, null) : null
     if (input.model && !explicit) return new ConfigError({ reason: 'Use --model provider/model' })
     // The coordinator keeps its model; /model in its channel changes it.

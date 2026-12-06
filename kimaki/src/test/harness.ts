@@ -5,6 +5,10 @@
 // against discord-digital-twin. The model is opencode-deterministic-provider,
 // answered by startTestModel() in this process.
 
+// A production shell on this machine exports the local-fork kill switch; with
+// it set the cloud (fake) transcribers stay unreachable and voice e2e fails.
+delete process.env['KIMAKI_DISABLE_CLOUD_TRANSCRIPTION']
+
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { promisify } from 'node:util'
 import crypto from 'node:crypto'
@@ -118,9 +122,16 @@ export type OpencodeTestServer = {
   // User skill folder (~/.agents/skills of the test HOME). It exists at start, so OpenCode watches it.
   skillsDirectory: string
   client: () => Promise<OpenCodeClient>
+  pause: () => () => void
   kill: () => Promise<void>
   start: () => Promise<void>
   stop: () => Promise<void>
+}
+
+export const TEST_GIT_ENV = {
+  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_KEY_0: 'init.defaultBranch',
+  GIT_CONFIG_VALUE_0: 'main',
 }
 
 export async function startOpencodeTestServer({
@@ -131,6 +142,7 @@ export async function startOpencodeTestServer({
   agents = {},
   mcp,
   plugins = [],
+  warming,
 }: {
   matchers?: DeterministicMatcher[]
   // OpenCode commands (`/name args` in Discord), e.g. { review: { template: 'Review: $ARGUMENTS' } }.
@@ -144,6 +156,8 @@ export async function startOpencodeTestServer({
   // MCP servers (config `mcp.servers`).
   mcp?: { servers: Record<string, { type: 'local'; command: string[] }> }
   plugins?: string[]
+  // OpenCode's own keep-alives (config `warming`), e.g. { interval: '500 millis', duration: '2 seconds' }.
+  warming?: { interval?: string; duration?: string }
 } = {}): Promise<OpencodeTestServer> {
   // realpath: macOS tmpdir is /var/... but OpenCode resolves /private/var/...
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kimaki-e2e-')))
@@ -184,6 +198,7 @@ export async function startOpencodeTestServer({
       // configDir on start, the same path as production.
       plugins: plugins.map((plugin) => pathToFileURL(plugin).href),
       ...(mcp && { mcp }),
+      ...(warming && { warming }),
     }),
     OPENCODE_DISABLE_PROJECT_CONFIG: '1',
     OPENCODE_DISABLE_MODELS_FETCH: '1',
@@ -238,6 +253,11 @@ export async function startOpencodeTestServer({
     projectDirectory,
     skillsDirectory,
     client,
+    pause: () => {
+      const child = current.child
+      if (!child?.kill('SIGSTOP')) throw new Error('Could not pause the OpenCode test server')
+      return () => { child.kill('SIGCONT') }
+    },
     kill,
     start,
     stop: async () => {
@@ -1051,6 +1071,21 @@ export function toolParts({
   ]
 }
 
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// The `when` of a step that follows a tool call of the turn started by `marker`: that call is the
+// newest one in the prompt. A silent note that arrived during the call (<session-started>,
+// coordinator.ts) is then the latest user text instead of the marker.
+export function afterToolCall({ marker, toolCallId }: { marker: string; toolCallId: string }): NonNullable<DeterministicMatcher['when']> {
+  const id = escapeRegex(toolCallId)
+  return {
+    latestUserTextRegex: `${escapeRegex(marker)}|^<session-started `,
+    rawPromptRegex: `"toolCallId":"${id}"(?![\\s\\S]*"toolCallId":"(?!${id}"))`,
+  }
+}
+
 // Each step of a scripted turn matches on the tool call id of the previous
 // step, which is in the raw prompt only after that tool ran.
 export function scriptedTurn({
@@ -1062,22 +1097,20 @@ export function scriptedTurn({
   steps: Array<{ id: string; tool: string; input: ToolInput }>
   finalText: string
 }): DeterministicMatcher[] {
-  const toolMatchers = steps.map((step, index): DeterministicMatcher => {
-    const previous = steps[index - 1]
-    return {
-      id: `${marker}-${step.id}`,
-      priority: 100 + index,
-      when: { latestUserTextIncludes: marker, ...(previous && { rawPromptIncludes: previous.id }) },
-      then: { parts: toolParts({ toolCallId: step.id, toolName: step.tool, input: step.input }) },
-    }
-  })
-  const last = steps[steps.length - 1]
+  const after = (previous: { id: string } | undefined) =>
+    previous ? afterToolCall({ marker, toolCallId: previous.id }) : { latestUserTextIncludes: marker }
+  const toolMatchers = steps.map((step, index): DeterministicMatcher => ({
+    id: `${marker}-${step.id}`,
+    priority: 100 + index,
+    when: after(steps[index - 1]),
+    then: { parts: toolParts({ toolCallId: step.id, toolName: step.tool, input: step.input }) },
+  }))
   return [
     ...toolMatchers,
     {
       id: `${marker}-final`,
       priority: 100 + steps.length,
-      when: { latestUserTextIncludes: marker, ...(last && { rawPromptIncludes: last.id }) },
+      when: after(steps[steps.length - 1]),
       then: { parts: textParts(finalText) },
     },
   ]

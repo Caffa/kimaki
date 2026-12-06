@@ -38,9 +38,12 @@
 
 import { isBuiltinSkill } from './builtin-skills.ts'
 import {
+  ApplicationCommand,
+  ApplicationCommandType,
   Events,
   MessageFlags,
   PermissionFlagsBits,
+  RateLimitError,
   SlashCommandBuilder,
   type AutocompleteInteraction,
   type ButtonInteraction,
@@ -87,6 +90,9 @@ const logger = createLogger('COMMANDS')
 
 const MAX_COMMANDS = 100
 const NAME_LIMIT = 32
+// A rate limited registration waits at least this long: the daily create limit
+// answers like a short bucket limit (Retry-After of about 40s) for hours.
+const RATE_LIMIT_RETRY_MS = 10 * 60_000
 const CATALOG_EVENTS: ReadonlySet<string> = new Set(['server.connected', 'agent.updated', 'command.updated', 'skill.updated'])
 
 // Local fork: only agents whose id or name contains this substring get a
@@ -998,6 +1004,15 @@ export function registerSlashCommands(
   // One registration pass at a time; a request made during a pass runs one more
   // pass, so an older catalog read never overwrites a newer one.
   const passes: { active: Promise<void> | null; dirty: boolean; closed: boolean } = { active: null, dirty: false, closed: false }
+  // One pending retry after a rate limited registration.
+  const retry: { timer: ReturnType<typeof setTimeout> | null } = { timer: null }
+  function retryLater(delay: number) {
+    if (retry.timer || passes.closed) return
+    retry.timer = setTimeout(() => {
+      retry.timer = null
+      void registerAll()
+    }, delay)
+  }
 
   // Brings every guild's commands in line with the current OpenCode catalog.
   function registerAll(): Promise<void> {
@@ -1127,6 +1142,7 @@ export function registerSlashCommands(
     async stop(): Promise<void> {
       unsubscribe()
       passes.closed = true
+      if (retry.timer) clearTimeout(retry.timer)
       await passes.active
     },
   }

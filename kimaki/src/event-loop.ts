@@ -30,6 +30,7 @@ import {
   emptyView,
   eventSessionId,
   isKimakiEvent,
+  jobEvent,
   reduce,
   type Effect,
   type KimakiEvent,
@@ -321,6 +322,14 @@ export function createEventLoop({
     const activeIds = Object.keys(active)
     const targets = threadIds ?? [...new Set([...Object.keys(threads), ...activeIds.flatMap((id) => sessionThreads[id] ?? [])])]
     const at = Date.now()
+    const knownShells = targets.some((threadId) => Object.keys(threads[threadId]?.shells ?? {}).length > 0)
+    const activeShellIds = knownShells
+      ? await client.debug.location.list({ signal }).then(async (locations) => {
+        const pages = await Promise.all(locations.map((location) => client.shell.list({ location }, { signal })))
+        return pages.flatMap(({ data }) => data.flatMap((shell) => shell.status === 'running' ? [shell.id] : []))
+      }).catch((cause) => new OpenCodeError({ operation: 'sync running shells', cause }))
+      : []
+    if (activeShellIds instanceof Error) return activeShellIds
     const results = await Promise.all(
       targets.map(async (threadId): Promise<OpenCodeError | ThreadSnapshot | null> => {
         const root = roots[threadId]
@@ -344,6 +353,7 @@ export function createEventLoop({
           at,
           directory,
           activeSessionIds,
+          activeShellIds: activeShellIds.filter((id) => view?.shells[id] !== undefined),
           sessions: sessions.filter((session): session is SessionSnapshot => !(session instanceof Error)),
         }
         return { threadId, event }
@@ -467,16 +477,17 @@ export function createEventLoop({
       deliver(threadId, event)
     },
 
-    onEvent(event: V2Event): void {
-      if (CATALOG_EVENTS.has(event.type)) {
+    onEvent(raw: V2Event): void {
+      if (CATALOG_EVENTS.has(raw.type)) {
         // Credential events have no location: they can change every directory.
-        const directories = event.location ? [event.location.directory] : [...modelCatalog.keys()]
+        const directories = raw.location ? [raw.location.directory] : [...modelCatalog.keys()]
         for (const directory of directories) {
           if (modelCatalog.has(directory)) void loadModels(directory, { reload: true })
         }
         return
       }
-      const sessionId = eventSessionId(event)
+      const event = jobEvent(raw) ?? raw
+      const sessionId = event.type === 'kimaki.job' ? event.job.sessionID : eventSessionId(event)
       if (!sessionId) return
       const { sessionThreads } = store.getState()
       const threadId = sessionThreads[sessionId]

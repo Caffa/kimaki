@@ -1,5 +1,103 @@
 # Changelog
 
+## 1.10.0
+
+1. **The coordinator no longer repeats answers you already read.** When it starts a worker with `kimaki send --user`, or sends a follow-up to a thread you started, you follow that thread in your sidebar and read its answer there. The coordinator still gets the answer to check it and plan the next step, marked with a `<shown-to-user>` block. It now stays quiet in the channel, or posts one short line with the thread link when it adds something new. `kimaki send --wait` and `kimaki session wait` print the same block after the answer of a thread you follow.
+
+2. **The coordinator no longer starts the same worker twice.** A message you send in a coordinator channel interrupts its running `kimaki send`, so the new thread in the command output was lost and the coordinator sent the task again. It now gets every thread it starts as a silent `<session-started>` note, also after an interrupt, and sends your new message to that thread as a follow-up.
+
+3. **`q` is a short alias of the `queue` suffix.** End a message with `. q`, `! Q` or `q` on its own last line to queue it after the current run. `btw q` forks like `btw queue`. Case does not matter, and a word that only ends in q, like `faq`, does not match:
+
+   ```bash
+   kimaki send --thread <thread_id> --prompt 'Run the tests after your current work. q'
+   ```
+
+4. **`/agent` takes the agent as an inline option** with autocomplete, so picking an agent is one step. In a thread it switches the session agent; in a project channel it sets the agent for new sessions:
+
+   ```
+   /agent name:plan
+   ```
+
+5. **`/clear-queue` and `/abort` list every queued message they removed.** Before, the reply only gave a count, so an older queued message could be removed without notice:
+
+   ```
+   -# Cleared 2 queued messages
+   -# » Also add the app icon to the headline
+   -# » Make the left mascot smaller
+   ```
+
+   `kimaki session queue clear` and `kimaki session abort` return the removed texts in `cleared` (an array, before a number).
+
+6. **The footer counts background shells started inside Code Mode scripts.** When a `tools.shell` call in an `execute` script outlives its timeout and moves to the background, the footer now shows it:
+
+   ```
+   -# *main ⋅ 2s ⋅ claude-opus-5-5#high ⋅ 1 bg shell*
+   ```
+
+7. **`kimaki buttons` and `kimaki upload-request` work from Code Mode again.** Newer OpenCode versions give each call inside `execute` its own call ID, and the commands failed after 10 seconds with `No running shell call observed`. The buttons now appear right after the `execute` line.
+
+## 1.9.0
+
+1. **The coordinator knows what you write in worker threads.** Each message you send directly in a worker thread reaches the coordinator at once as a silent `<thread-prompt>` note that names the thread and session. It does not make the coordinator reply, and steers that interrupt each other are no longer lost. Every finished or failed thread run now wakes the coordinator. Runs it did not start come with a short note and no answer, which keeps its context small: it reads the session when it needs the result, and continues the work after an error.
+
+2. **The footer shows background work that is still running.** When a turn ends while background shells or tasks run, the footer counts them. Counts of zero are left out. The context percent shows again when the bot's model catalog has no context limit for the model, because Kimaki asks OpenCode again before posting the footer:
+
+   ```
+   -# *fix-login ⋅ 2m 30s ⋅ 71% ⋅ claude-opus-4-6 ⋅ 2 bg shells ⋅ 1 bg task*
+   ```
+
+3. **`kimaki session wait` waits for background shells.** It keeps waiting while a session or one of its subagents has a running background shell, even after the model turn ends. `kimaki session list --active` also lists these sessions and their parents. Shell ownership comes from OpenCode, so unrelated work in the same folder does not block a wait.
+
+4. **Code Mode works in Discord.** OpenCode 2 agents can run many tools from one JavaScript script with `execute`. Kimaki now shows the whole script as one line with the `description` the agent writes, like a shell command, instead of one line per inner call:
+
+   ```
+   -# ┣ execute _Look up models and MCP resources_
+   ```
+
+   A failure line shows only when the script throws. `kimaki buttons` and `kimaki upload-request` also work from `tools.shell(...)` inside `execute`. Before, they failed with `No running shell call observed` after a 10 second wait.
+
+5. **`kimaki buttons` and `kimaki sleep` tell the agent if its answer reached Discord.** Some providers record text written before the command as hidden reasoning, so Discord showed only the buttons. Both commands now say whether the turn has shown any text, and ask for the full answer when it has not.
+
+6. **`/new-session` opens the thread at once.** Kimaki creates and links the Discord thread without waiting for OpenCode. Messages you send while the session starts are handled when it is ready. Agents also get a short, specific thread title with `kimaki session title`.
+
+7. **Grok is easier to find in `/login`.** It shows as **xAI (Grok)**, with the login methods OpenCode provides, including **SuperGrok Subscription** on OpenCode versions that support it. The first page of providers follows current OpenRouter usage rankings.
+
+8. **Agents reply with a neutral style.** The system prompt asks for concise, clear and direct answers whose length fits the request, instead of strict rules for the fewest words and 2-line paragraphs.
+
+## 1.8.0
+
+Kimaki now requires **OpenCode 2.0.29 or later**.
+
+1. **Manage MCP servers from Discord.** Run `/mcp` in a project channel or session thread to connect, disconnect, or retry a server. The change applies to the session's folder, including a worktree, and does not edit `opencode.json`. See [MCP setup](https://kimaki.dev/docs/configuration/mcp).
+
+2. **Set instructions for your Discord sessions.** Put `KIMAKI.md` in your Kimaki data folder to give all Kimaki sessions the same instructions. Put coordinator-only instructions in `KIMAKI_COORDINATOR.md`. Edits reach existing sessions on the next message without clearing the prompt cache.
+
+   ```bash
+   echo 'Always reply in Italian.' > ~/.kimaki/KIMAKI.md
+   ```
+
+3. **Put recently used project channels first.** Start Kimaki with `kimaki --sort-channels`. A message or slash command in a project channel or one of its threads moves that channel to the top of this machine's category. The option is off by default.
+
+4. **See saved logins and sign in from another device.** An owner or administrator can run `/accounts` to see the active login, known email addresses, and expired tokens or fallback blocks. `/login` puts popular providers first. For **Sign in with ChatGPT** on another device, copy the URL of the failed `127.0.0.1` page and choose **Paste redirect URL**.
+
+5. **Retry voice messages without recording them again.** Kimaki retries temporary transcription failures and shows when it will try again. If it gives up, click **Retry**. If the bot was offline and never replied, reply `retranscribe` to the original voice message. Discord now shows its inline player for audio sent with `kimaki upload-to-discord`.
+
+6. **Large idle sessions use less prompt cache.** Kimaki compacts sessions over 500k tokens, including workers, before their prompt cache expires. Coordinators still compact from 100k tokens. If OpenCode's `warming` is on, Kimaki waits for it to end. Active sessions and sessions started in the OpenCode TUI are not compacted by Kimaki.
+
+7. **Claude Pro and Max send less data.** Kimaki compresses requests with gzip and uploads each image or PDF once until the upload expires. Later requests reference the file instead of sending it again. API key connections and custom base URLs are unchanged.
+
+8. **Slash commands survive restarts.** Kimaki waits for OpenCode plugins to load before reading the catalog. It only writes changed commands to Discord, and a Discord rate limit no longer blocks startup.
+
+9. **Discord notices no longer look like agent replies.** Fork notices, status messages, and errors use small subtext. The agent's reply stays full-width.
+
+10. **Diagnose prompts that did not run.** Kimaki reports OpenCode plugin failures even after the plugin was previously active. `kimaki.log` records up to 4,000 characters of each incoming prompt so you can recover it if a session fails to start. Check the log for private prompt text before sharing it.
+
+Thanks @Xipzer for `retranscribe`.
+
+Fixes https://github.com/remorses/kimaki/issues/259
+
+Closes https://github.com/remorses/kimaki/issues/263
+
 ## 1.7.1
 
 1. **New worktrees start much faster.** Kimaki no longer installs dependencies when it creates a worktree (`/new-worktree`, `kimaki send --worktree`, automatic worktrees), so a slow or failed install no longer blocks the session. Submodules are still initialized. Sessions that run in a worktree get a short instruction to install dependencies and build what is needed before they run scripts, builds or tests.

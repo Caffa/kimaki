@@ -17,7 +17,13 @@ beforeAll(async () => {
   ;[server, twin] = await Promise.all([startOpencodeTestServer(), startTwin()])
   await seedProjectChannel({ dataDir: dataA, channelId: twin.channelId, guildId: twin.discord.guildId, directory: server.projectDirectory })
   await seedProjectChannel({ dataDir: dataB, channelId: twin.quietChannelId, guildId: twin.discord.guildId, directory: server.projectDirectory })
-  ;[a, b] = await Promise.all([startTestBot({ dataDir: dataA, twin, server }), startTestBot({ dataDir: dataB, twin, server })])
+  // Sequential, not Promise.all: both bots share the twin's application
+  // identity, so concurrent guild registrations race the same command names
+  // (the twin's unique constraint answers 500 and the loser's retry pass is
+  // minutes away). Started in order, the second bot diffs the first one's
+  // commands and registers nothing.
+  a = await startTestBot({ dataDir: dataA, twin, server })
+  b = await startTestBot({ dataDir: dataB, twin, server })
   await warmUp({ server })
 }, 60_000)
 afterAll(async () => {

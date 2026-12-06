@@ -33,7 +33,10 @@ let dataDir: string
 beforeAll(async () => {
   dataDir = tempDataDir()
   ;[server, twin] = await Promise.all([startOpencodeTestServer({ matchers, agents: { 'late-orchestrator': { description: 'Late agent', mode: 'primary' } } }), startTwin()])
+  const uncachedDirectory = path.join(server.projectDirectory, 'uncached')
+  fs.mkdirSync(uncachedDirectory)
   await seedProjectChannel({ dataDir, channelId: twin.channelId, guildId: twin.discord.guildId, directory: server.projectDirectory })
+  await seedProjectChannel({ dataDir, channelId: twin.quietChannelId, guildId: twin.discord.guildId, directory: uncachedDirectory })
   bot = await startTestBot({ dataDir, twin, server })
 })
 
@@ -75,38 +78,82 @@ test('agents loaded after startup get their slash commands', async () => {
   `)
 })
 
-test('a skill change adds its command; catalog events with the same catalog write nothing to Discord', async () => {
+test('the footer shows context usage without a preloaded model catalog', async () => {
+  const { discord, quietChannelId: channelId } = twin
+  // A failed catalog load leaves the event loop without model metadata.
+  // Keep the real OpenCode connection available for the turn itself.
+  bot.eventLoop.onDisconnect()
+  try {
+    const content = 'No catalog late-marker'
+    await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content })
+    const thread = await discord.channel(channelId).waitForThread({ timeout: 8_000, predicate: (found) => found.name === content })
+    await waitForFooter({ discord, threadId: thread.id })
+    const text = await discord.thread(thread.id).text()
+    expect(text).toMatchInlineSnapshot(`
+      "--- from: user (tommy)
+      No catalog late-marker
+      --- from: assistant (TestBot)
+      -# *using deterministic-provider/deterministic-v2 ⋅ build*
+      late reply
+      -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*"
+    `)
+  } finally {
+    const result = await bot.eventLoop.onConnect({ client: await server.client(), reconnect: true, signal: AbortSignal.timeout(10_000) })
+    if (result instanceof Error) throw result
+  }
+})
+
+test('skill changes write only the changed command; the same catalog writes nothing', async () => {
   const skillFile = path.join(server.skillsDirectory, 'demo', 'SKILL.md')
-  const skillText = '---\nname: demo\ndescription: Demo skill\n---\nDemo.\n'
-  const nextCatalogEvent = () =>
-    new Promise<void>((resolve) => {
-      const stop = bot.opencode.subscribe((event) => {
-        if (event.type !== 'skill.updated') return
-        stop()
-        resolve()
-      })
-    })
-  const waitForCommand = async () => {
-    const deadline = Date.now() + 8_000
-    while (Date.now() < deadline && !(await registeredNames()).includes('demo-skill')) {
-      await new Promise((resolve) => setTimeout(resolve, 100))
+  const skillText = (description: string) => `---\nname: demo\ndescription: ${description}\n---\nDemo.\n`
+  const commandsRoute = Routes.applicationGuildCommands(bot.discord.user!.id, twin.discord.guildId)
+  // Our registration writes guild commands with its own fetch (budget 30034
+  // detection), not discord.js REST, so hook fetch instead of rest events.
+  const originalFetch = globalThis.fetch
+  const writes: string[] = []
+  globalThis.fetch = async (input: Parameters<typeof originalFetch>[0], init?: Parameters<typeof originalFetch>[1]) => {
+    try {
+      return await originalFetch(input, init)
+    } finally {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET' && url.includes(commandsRoute)) writes.push(method)
     }
   }
+  const until = async (done: () => Promise<boolean>) => {
+    const deadline = Date.now() + 8_000
+    while (Date.now() < deadline && !(await done())) await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  const demo = async () => (await twin.discord.getRegisteredCommands()).find((command) => command.name === 'demo-skill')
+
   fs.mkdirSync(path.dirname(skillFile), { recursive: true })
-  fs.writeFileSync(skillFile, skillText)
-  await waitForCommand()
-  expect(await registeredNames()).toContain('demo-skill')
+  fs.writeFileSync(skillFile, skillText('Demo skill'))
+  await until(async () => Boolean(await demo()))
+  expect(writes).toEqual(['POST'])
+  const id = (await demo())?.id
 
   // Same file content again: OpenCode rescans and publishes skill.updated, the commands stay the same.
-  const bulkWrites: string[] = []
-  const commandsRoute = Routes.applicationGuildCommands(bot.discord.user!.id, twin.discord.guildId)
-  bot.discord.rest.on('response', (request) => {
-    if (['PUT', 'POST', 'PATCH', 'DELETE'].includes(request.method) && request.path === commandsRoute) bulkWrites.push(request.path)
+  const event = new Promise<void>((resolve) => {
+    const stop = bot.opencode.subscribe((event) => {
+      if (event.type !== 'skill.updated') return
+      stop()
+      resolve()
+    })
   })
-  const event = nextCatalogEvent()
-  fs.writeFileSync(skillFile, skillText)
+  fs.writeFileSync(skillFile, skillText('Demo skill'))
   await event
   // Let the pass that the event started finish.
   await new Promise((resolve) => setTimeout(resolve, 300))
-  expect(bulkWrites).toEqual([])
+  expect(writes).toEqual(['POST'])
+
+  // A new description edits the command in place: same ID, no create.
+  fs.writeFileSync(skillFile, skillText('Changed demo skill'))
+  await until(async () => (await demo())?.description === 'Changed demo skill')
+  expect(writes).toEqual(['POST', 'PATCH'])
+  expect((await demo())?.id).toBe(id)
+
+  fs.rmSync(path.dirname(skillFile), { recursive: true })
+  await until(async () => !(await demo()))
+  expect(writes).toEqual(['POST', 'PATCH', 'DELETE'])
+  globalThis.fetch = originalFetch
 })

@@ -35,7 +35,7 @@ test('catalog names are sanitized, keep their suffix, skip collisions and MCP pr
   })
   expect(reversed.commands).toEqual(commands)
   const names = commands.map((command) => command.name)
-  expect(names.length).toBe(81)
+  expect(names.length).toBe(82)
   expect(names.filter((name) => !name.startsWith('skill-'))).toMatchInlineSnapshot(`
     [
       "cwd",
@@ -43,6 +43,7 @@ test('catalog names are sanitized, keep their suffix, skip collisions and MCP pr
       "worktrees",
       "merge-worktree",
       "login",
+      "accounts",
       "transcription-key",
       "new-session",
       "resume",
@@ -423,6 +424,7 @@ function makeFakeBot({
     endpoint: {
       client: {
         integration: { list: async () => ({ data: [] }) },
+        model: { default: async () => ({}) },
         agent: { list: async () => ({ data: [...testCatalog.agents] }) },
         command: { list: async () => ({ data: [...testCatalog.commands] }) },
         skill: { list: async () => ({ data: [] }) },

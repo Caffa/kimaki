@@ -19,6 +19,8 @@
 // button (custom id voice_retry:<messageId>) that handles the voice message again.
 // Permanent errors (and download failures) show that button; transient ones are
 // persisted with the audio and retried in the background (failed-voice.ts).
+// A voice message sent while the bot was offline gets no reply: replying
+// `retranscribe` to it (or any voice message) handles it again the same way.
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -253,6 +255,13 @@ async function clickVoiceRetry(bot: Bot, interaction: ButtonInteraction) {
 
 export const voiceRetryRoutes: InteractionRoutes = { buttons: { [VOICE_RETRY_PREFIX]: clickVoiceRetry } }
 
+// The voice message a `retranscribe` reply points at, else null (issue #263).
+async function retranscribeTarget(message: Message): Promise<Message | null> {
+  if (!message.reference?.messageId || message.attachments.size > 0 || message.content.trim().toLowerCase() !== 'retranscribe') return null
+  const replied = await message.fetchReference().catch(() => null)
+  return replied?.attachments.some((attachment) => isVoiceAttachment(attachmentLike(attachment))) ? replied : null
+}
+
 // A remote send envelope another machine's `kimaki send` posted in a channel this bot owns.
 async function handleRemoteEnvelope(bot: Bot, { message, channelId, threadId }: { message: Message; channelId: string; threadId: string | null }) {
   const footer = message.embeds[0]?.footer?.text
@@ -320,6 +329,8 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, voiceRet
     logger.log(`ignoring ${message.author.username}: no Kimaki permission`)
     return
   }
+  const replied = await retranscribeTarget(message)
+  if (replied) return handleMessage(bot, { message: replied, voiceRetry })
   // A coordinator channel has its root session under the channel ID.
   const coordinator = !thread && isCoordinatorChannel(bot, channelId)
   const sessionId = bot.store.getState().roots[thread?.id ?? (coordinator ? channelId : '')]
@@ -418,9 +429,7 @@ async function deliverRoute(bot: Bot, input: {
   reportError: (error: Error) => Promise<void>
 }): Promise<Error | void> {
   const { message, messageId, channelId, thread, projectDirectory, author, route, files, voice, coordinator, channel, reportError } = input
-  const detail = route.kind === 'command' ? ` /${route.name}` : route.kind === 'skill' ? ` ${route.id}` : ''
-  const attached = files.length > 0 ? `, ${files.length} file(s)` : ''
-  logger.log(`${route.kind}${detail} from ${author.username} in ${thread ? `thread ${thread.id}` : `channel ${channelId}`}${attached}`)
+  // dispatch, startSession and startCoordinator log the prompt (logPrompt).
   // The transcription is not visible anywhere else.
   if (voice && (thread || coordinator) && route.kind !== 'shell' && route.kind !== 'command' && route.kind !== 'skill') {
     // A long transcript continues in more messages after the reply.
@@ -631,6 +640,16 @@ export function createIngress() {
       await task().catch((error: Error) => logger.error(`ingress failed`, error))
     })
     chains.set(channelId, next)
+    void next.then(() => {
+      if (chains.get(channelId) === next) chains.delete(channelId)
+    })
+  }
+
+  // A thread can be visible before its first prompt and binding are ready.
+  function holdThread(bot: Bot, threadId: string) {
+    const ready = Promise.withResolvers<void>()
+    serialize({ bot, channelId: threadId, task: () => ready.promise })
+    return { [Symbol.dispose]: () => ready.resolve() }
   }
 
   function register(bot: Bot, voiceRetry: FailedVoiceRetry) {
@@ -682,5 +701,5 @@ export function createIngress() {
     serialize({ bot, channelId: message.channelId, task: () => handleMessage(bot, { message, statusMessage: status, voiceRetry }) })
   }
 
-  return { register, retry }
+  return { register, retry, holdThread }
 }

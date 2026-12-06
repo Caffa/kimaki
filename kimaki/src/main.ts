@@ -138,6 +138,9 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates],
     partials: [Partials.Channel, Partials.Message, Partials.User, Partials.ThreadMember],
     rest: {
+      // discord.js retries a 429 until it passes. Command creates fail fast instead
+      // (slash-commands.ts retries later): a full daily create budget would block them for hours.
+      rejectOnRateLimit: (data) => data.method.toUpperCase() === 'POST' && data.route.endsWith('/commands'),
       ...(options.discordRestUrl && { api: options.discordRestUrl }),
       version: '10',
       makeRequest: cappedMakeRequest,
@@ -184,6 +187,11 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
       if (result instanceof Error) return result
     },
     footerDefaults: (channelId) => channelDefaults({ db, opencode }, channelId),
+    footerModelLimit: async ({ directory, model, signal }) => {
+      const catalog = await oc({ opencode }, 'model.list', (client) => client.model.list({ location: { directory } }, { signal }))
+      if (catalog instanceof Error) return catalog
+      return catalog.data.find((candidate) => candidate.providerID === model.providerID && candidate.id === model.id)?.limit.context ?? null
+    },
   })
   cleanup.defer(() => effects.stop())
   const voiceCalls = createVoiceCalls({ opencodeConfigDir: options.opencodeConfigDir })

@@ -78,7 +78,7 @@ Kimaki adds a layer of orchestration features on top of OpenCode. The ones worth
 
 ## How messages reach a session
 
-A message you send during an active run **interrupts** it. Kimaki cancels pending questions and permission prompts, stops the current run, and sends your message, so the agent picks up your new input right away. To wait for the run to finish instead, end the message with `. queue` or use `/queue`. See [Message Handling](https://kimaki.dev/docs/core-concepts/message-handling).
+A message you send during an active run **interrupts** it. Kimaki cancels pending questions and permission prompts, stops the current run, and sends your message, so the agent picks up your new input right away. To wait for the run to finish instead, end the message with `. queue` (or the short `. q`) or use `/queue`. See [Message Handling](https://kimaki.dev/docs/core-concepts/message-handling).
 
 ## Setup
 
@@ -108,6 +108,7 @@ Kimaki ships a full set of slash commands and a CLI. The most common slash comma
 | `/model` | Change the AI model for this channel or session |
 | `/agent` | Change the agent for this channel or session |
 | `/login` | Authenticate a provider (OAuth subscription or API key) |
+| `/accounts` | Show saved OAuth logins: email, active account, fallback blocks, expired tokens |
 | `/queue <message>` | Queue a message to send after the current response finishes |
 | `/btw <prompt>` | Fork context into a new thread to ask a side question |
 | `/new-worktree <name>` | Start a session in an isolated git worktree |

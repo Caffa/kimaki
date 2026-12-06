@@ -1,4 +1,4 @@
-// agentSelection retries: a cold OpenCode location answers integration.list
+// agentSelection retries: a cold OpenCode location answers model.default/agent.list
 // before markdown/plugin agents land in agent.list (anomalyco/opencode#51282),
 // so a saved channel agent was rejected with "is not available in this project".
 
@@ -11,7 +11,7 @@ function agent(id: string, name = id): AgentListItem {
 }
 
 type Client = {
-  integration: { list: (input?: unknown) => Promise<{ data?: unknown[] }> }
+  model: { default: (input?: unknown) => Promise<unknown> }
   agent: { list: (input?: unknown) => Promise<{ data: AgentListItem[] }> }
 }
 
@@ -24,7 +24,7 @@ describe('agentSelection', () => {
   test('a provided list that contains the agent wins without touching OpenCode', async () => {
     let calls = 0
     const client: Client = {
-      integration: { list: async () => (calls++, {}) },
+      model: { default: async () => (calls++, {}) },
       agent: { list: async () => (calls++, { data: [agent('norm-orchestrator')] }) },
     }
     const result = await agentSelection(botWith(client), {
@@ -40,9 +40,9 @@ describe('agentSelection', () => {
     const builtins = [agent('build'), agent('plan')]
     const full = [...builtins, agent('norm-orchestrator', 'Norm Orchestrator')]
     let agentCalls = 0
-    let integrationCalls = 0
+    let defaultCalls = 0
     const client: Client = {
-      integration: { list: async () => (integrationCalls++, {}) },
+      model: { default: async () => (defaultCalls++, {}) },
       agent: {
         list: async () => {
           agentCalls++
@@ -55,14 +55,14 @@ describe('agentSelection', () => {
     expect(result instanceof Error).toBe(false)
     // Name matching is also retried: the last list knew it by name only.
     expect(agentCalls).toBe(3)
-    expect(integrationCalls).toBe(3)
+    expect(defaultCalls).toBe(3)
   })
 
   test('an agent the catalog never reports is rejected after the retries', async () => {
     const builtins = [agent('build'), agent('plan')]
     let agentCalls = 0
     const client: Client = {
-      integration: { list: async () => ({}) },
+      model: { default: async () => ({}) },
       agent: {
         list: async () => {
           agentCalls++
@@ -78,7 +78,7 @@ describe('agentSelection', () => {
 
   test('case-insensitive match on id and name', async () => {
     const client: Client = {
-      integration: { list: async () => ({}) },
+      model: { default: async () => ({}) },
       agent: { list: async () => ({ data: [agent('norm-orchestrator', 'Norm Orchestrator'), agent('build')] }) },
     }
     const byId = await agentSelection(botWith(client), { directory: '/repo', agent: 'NORM-ORCHESTRATOR' })
