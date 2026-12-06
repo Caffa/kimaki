@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { Routes } from 'discord.js'
 import type { DeterministicMatcher } from 'opencode-deterministic-provider'
-import { afterAll, beforeAll, expect, test } from 'vitest'
+import { afterAll, beforeAll, expect, onTestFinished, test } from 'vitest'
 
 import type { BotHandle } from './main.ts'
 import {
@@ -120,6 +120,9 @@ test('skill changes write only the changed command; the same catalog writes noth
       if (method !== 'GET' && url.includes(commandsRoute)) writes.push(method)
     }
   }
+  onTestFinished(() => {
+    globalThis.fetch = originalFetch
+  })
   const until = async (done: () => Promise<boolean>) => {
     const deadline = Date.now() + 8_000
     while (Date.now() < deadline && !(await done())) await new Promise((resolve) => setTimeout(resolve, 100))

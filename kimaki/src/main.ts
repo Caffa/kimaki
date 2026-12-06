@@ -138,9 +138,6 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates],
     partials: [Partials.Channel, Partials.Message, Partials.User, Partials.ThreadMember],
     rest: {
-      // discord.js retries a 429 until it passes. Command creates fail fast instead
-      // (slash-commands.ts retries later): a full daily create budget would block them for hours.
-      rejectOnRateLimit: (data) => data.method.toUpperCase() === 'POST' && data.route.endsWith('/commands'),
       ...(options.discordRestUrl && { api: options.discordRestUrl }),
       version: '10',
       makeRequest: cappedMakeRequest,

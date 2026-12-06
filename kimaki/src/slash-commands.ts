@@ -38,12 +38,9 @@
 
 import { isBuiltinSkill } from './builtin-skills.ts'
 import {
-  ApplicationCommand,
-  ApplicationCommandType,
   Events,
   MessageFlags,
   PermissionFlagsBits,
-  RateLimitError,
   SlashCommandBuilder,
   type AutocompleteInteraction,
   type ButtonInteraction,
@@ -64,7 +61,7 @@ import { applyAgent, createPreferenceRoutes, switchModel, variantChoices, varian
 import { sessionRoutes } from './commands/session-commands.ts'
 import { SKIPPED_COMMANDS, threadRoutes } from './commands/thread-commands.ts'
 import { worktreeRoutes } from './commands/worktree-commands.ts'
-import { ConfigError, DiscordError } from './errors.ts'
+import { ConfigError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
 import { canUseKimaki, voiceRetryRoutes } from './ingress.ts'
 import {
@@ -90,9 +87,6 @@ const logger = createLogger('COMMANDS')
 
 const MAX_COMMANDS = 100
 const NAME_LIMIT = 32
-// A rate limited registration waits at least this long: the daily create limit
-// answers like a short bucket limit (Retry-After of about 40s) for hours.
-const RATE_LIMIT_RETRY_MS = 10 * 60_000
 const CATALOG_EVENTS: ReadonlySet<string> = new Set(['server.connected', 'agent.updated', 'command.updated', 'skill.updated'])
 
 // Local fork: only agents whose id or name contains this substring get a
@@ -497,8 +491,8 @@ export function buildCommands({
 type CommandBody = RESTPostAPIChatInputApplicationCommandsJSONBody
 
 // A live command as the diff reads it. Discord's fetch returns discord.js
-// ApplicationCommand instances, which satisfy this subset; plain objects make
-// the helper unit-testable without a client.
+// command instances, which satisfy this subset; plain objects make the helper
+// unit-testable without a client.
 export type LiveCommand = {
   id: string
   name: string
@@ -542,7 +536,7 @@ function sameCommand(live: LiveCommand, wanted: CommandBody): boolean {
   return live.description === wanted.description && optionsEqual(live.options, wanted.options ?? [])
 }
 
-// Upstream defers to ApplicationCommand.optionsEqual over live discord.js
+// Upstream defers to discord.js's own optionsEqual over live command
 // instances; this fork compares plain objects, so these are its semantics
 // reduced to the fields the fork builds: options count in builder order, then
 // per option name, type, description, required and autocomplete
@@ -1004,15 +998,6 @@ export function registerSlashCommands(
   // One registration pass at a time; a request made during a pass runs one more
   // pass, so an older catalog read never overwrites a newer one.
   const passes: { active: Promise<void> | null; dirty: boolean; closed: boolean } = { active: null, dirty: false, closed: false }
-  // One pending retry after a rate limited registration.
-  const retry: { timer: ReturnType<typeof setTimeout> | null } = { timer: null }
-  function retryLater(delay: number) {
-    if (retry.timer || passes.closed) return
-    retry.timer = setTimeout(() => {
-      retry.timer = null
-      void registerAll()
-    }, delay)
-  }
 
   // Brings every guild's commands in line with the current OpenCode catalog.
   function registerAll(): Promise<void> {
@@ -1142,7 +1127,6 @@ export function registerSlashCommands(
     async stop(): Promise<void> {
       unsubscribe()
       passes.closed = true
-      if (retry.timer) clearTimeout(retry.timer)
       await passes.active
     },
   }
