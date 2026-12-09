@@ -9,6 +9,7 @@ import { autostartBot } from '../autostart.ts'
 import { readBuiltinSkills } from '../builtin-skills.ts'
 import { fileEditTool, recordToolEdits } from '../file-edit-log.ts'
 import { registerReminders, registerWarmup } from './coordinator.ts'
+import { registerToolLoopGuard } from './tool-loop-guard.ts'
 import { turnContext } from '../system-prompt.ts'
 
 const exec = promisify(execFile)
@@ -124,6 +125,11 @@ export default Plugin.define({
     await ctx.session.hook('context', shapeRequest)
     await ctx.session.hook('compaction', shapeRequest)
     await ctx.session.hook('generate', shapeRequest)
+    // Register the loop guard before the shell-env hook below, so it hashes
+    // the raw input: that hook rewrites `command` with a per-call
+    // KIMAKI_TOOL_CALL env var, which would make identical calls hash
+    // differently. Denies must reach the model, hence the throw inside.
+    await registerToolLoopGuard(ctx, marker)
     // On Windows the shell is often PowerShell or cmd.exe, which cannot run the POSIX
     // prefix, and Git Bash splits a `C:\...` PATH entry on `:`. There shell create.before
     // swaps the prefix for env vars, which every shell inherits (MSYS converts the
