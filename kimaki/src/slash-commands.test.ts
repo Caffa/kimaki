@@ -245,6 +245,50 @@ test('diffCommands: the built command list matches its own live copy', () => {
   expect(diffCommands({ live: liveCommands, wanted: commands })).toEqual({ creates: [], edits: [], deletes: [] })
 })
 
+test('buildCommands: a description cut after a space does not keep a trailing space', () => {
+  const fixed = createInteractionRegistry().definitions
+  const longDescription = 'x'.repeat(99) + ' ' + 'y'.repeat(20)
+  const catalog = { agents: [], commands: [], skills: [{ id: 'pdf-reading', description: longDescription }] }
+  const { commands } = buildCommands({ fixed, catalog })
+  const cmd = commands.find((command) => command.name === 'pdf-reading-skill')
+  expect(cmd).toBeDefined()
+  // Discord trims trailing whitespace; the built description must already be.
+  expect(cmd!.description).toBe('x'.repeat(99))
+})
+
+test('diffCommands: a live description trimmed by Discord produces no edit', () => {
+  const fixed = createInteractionRegistry().definitions
+  const longDescription = 'x'.repeat(99) + ' ' + 'y'.repeat(20)
+  const catalog = { agents: [], commands: [], skills: [{ id: 'pdf-reading', description: longDescription }] }
+  const { commands } = buildCommands({ fixed, catalog })
+  const target = commands.find((command) => command.name === 'pdf-reading-skill')!
+  // Discord stores the description with its trailing space trimmed.
+  const liveDescription = target.description.trimEnd() // simulates Discord trimming stored description
+  // Live copy as discord.js would return it, with camelCase option fields.
+  type OptionJson = { type: number; name: string; description: string; required?: boolean; autocomplete?: boolean; choices?: { name: string; value: string | number }[]; min_value?: number; max_value?: number; min_length?: number; max_length?: number }
+  const toLive = (option: OptionJson): LiveOption => ({
+    type: option.type,
+    name: option.name,
+    description: option.description,
+    required: option.required ?? false,
+    autocomplete: option.autocomplete,
+    choices: option.choices,
+    minValue: option.min_value,
+    maxValue: option.max_value,
+    minLength: option.min_length,
+    maxLength: option.max_length,
+  })
+  const liveCommands: LiveCommand[] = commands.map((command) => ({
+    id: `id-${command.name}`,
+    name: command.name,
+    description: command.name === target.name ? liveDescription : command.description,
+    options: (command.options ?? []).map(toLive),
+  }))
+  // Pre-fix, the wanted description ended in a space that Discord trimmed,
+  // so the live (trimmed) value never matched. After the fix both agree.
+  expect(diffCommands({ live: liveCommands, wanted: commands })).toEqual({ creates: [], edits: [], deletes: [] })
+})
+
 test('global essentials: agent, model, queue plus orchestrator shortcuts, respects filter', () => {
   const fixed = createInteractionRegistry().definitions
   const catalog = {

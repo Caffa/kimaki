@@ -443,7 +443,7 @@ export function buildCommands({
     dynamic.set(name!, target)
     const builder = new SlashCommandBuilder()
       .setName(name!)
-      .setDescription(text.replace(/\s+/g, ' ').trim().slice(0, 100) || '-')
+      .setDescription(text.replace(/\s+/g, ' ').trim().slice(0, 100).trimEnd() || '-')
       .setDMPermission(false)
     if (target.kind === 'agent') {
       builder
