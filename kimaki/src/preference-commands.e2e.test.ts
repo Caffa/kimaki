@@ -191,7 +191,6 @@ test('/model switches the session model from the next step, /model-variant its t
     [
       "Deterministic Provider",
       "Hugging Face",
-      "LM Studio",
       "Ollama",
       "OpenCode Zen",
     ]
