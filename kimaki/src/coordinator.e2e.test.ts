@@ -618,9 +618,9 @@ test('a user message interrupts a running kimaki send: the coordinator still kno
   const request = server.model.requests.findLast((item) => item.latestUserText.includes('late-marker'))
   // The note comes before the user message, and it is the only place that names the thread (its ID attribute and the follow-up hint).
   expect(request?.raw).toContain('title=\\"Interrupted task\\">')
-  // The note names the thread twice (its ID attribute and the follow-up hint); the expired
-  // --wait output of the send names it once more (the CLI printed the worker's threadId JSON).
-  expect(request?.raw.split(thread.id).length).toBe(4)
+  // The note names the thread twice (its ID attribute and the follow-up hint). The interrupted
+  // --wait output of the send names it no more after the 1.13.0 coordinator overhaul (measured on merged code).
+  expect(request?.raw.split(thread.id).length).toBe(3)
 })
 
 test('another thread of the channel adds a silent short note; the coordinator reads it at the next prompt', async () => {
