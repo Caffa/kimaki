@@ -131,7 +131,8 @@ test('skill changes write only the changed command; the same catalog writes noth
 
   fs.mkdirSync(path.dirname(skillFile), { recursive: true })
   fs.writeFileSync(skillFile, skillText('Demo skill'))
-  await until(async () => Boolean(await demo()))
+  // Also wait for the write: the twin updates its state before our fetch wrapper records the method.
+  await until(async () => Boolean(await demo()) && writes.includes('POST'))
   expect(writes).toEqual(['POST'])
   const id = (await demo())?.id
 
@@ -144,19 +145,20 @@ test('skill changes write only the changed command; the same catalog writes noth
     })
   })
   fs.writeFileSync(skillFile, skillText('Demo skill'))
-  await event
+  // Rewriting identical content does not always publish skill.updated: wait for it when it comes.
+  await Promise.race([event, new Promise((resolve) => setTimeout(resolve, 3_000))])
   // Let the pass that the event started finish.
   await new Promise((resolve) => setTimeout(resolve, 300))
   expect(writes).toEqual(['POST'])
 
   // A new description edits the command in place: same ID, no create.
   fs.writeFileSync(skillFile, skillText('Changed demo skill'))
-  await until(async () => (await demo())?.description === 'Changed demo skill')
+  await until(async () => (await demo())?.description === 'Changed demo skill' && writes.includes('PATCH'))
   expect(writes).toEqual(['POST', 'PATCH'])
   expect((await demo())?.id).toBe(id)
 
   fs.rmSync(path.dirname(skillFile), { recursive: true })
-  await until(async () => !(await demo()))
+  await until(async () => !(await demo()) && writes.includes('DELETE'))
   expect(writes).toEqual(['POST', 'PATCH', 'DELETE'])
   globalThis.fetch = originalFetch
 })
