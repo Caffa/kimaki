@@ -24,10 +24,10 @@ import { installShim, type LockServer } from './lock-server.ts'
 import { createLogger } from './logger.ts'
 import { createCoordinatorNotes } from './coordinator.ts'
 import { installPluginShim, watchOpencode, type OpencodeEndpoint } from './opencode-server.ts'
-import { countUserProjects } from './project.ts'
+import { countUserProjects, defaultMachineName } from './project.ts'
 import { createScheduler, systemClock, type Clock } from './scheduler.ts'
 import { createEventRecorder, syncSessionTranscript } from './session-events.ts'
-import { channelDefaults, createPluginWait, refreshCliContext } from './sessions.ts'
+import { channelDefaults, createPluginWait, recordBtwMessage, refreshCliContext } from './sessions.ts'
 import { createInteractionRegistry, registerSlashCommands } from './slash-commands.ts'
 import { createSleepLock } from './sleeps.ts'
 import { createBotStore } from './store.ts'
@@ -43,6 +43,8 @@ export type StartBotOptions = {
   token: string
   // Credentials.appId; must have a bot_tokens row.
   appId: string
+  // --machine-name. Default: defaultMachineName().
+  machine?: string
   // Bound by the caller before migration and onboarding; startBot owns it from here.
   lock: LockServer
   // discord.js REST `api` URL: gateway-proxy in gateway mode, the digital twin
@@ -183,6 +185,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
       const result = await oc({ opencode }, 'mark session viewed', (client) => client.session.view({ sessionID: sessionId, idle }))
       if (result instanceof Error) return result
     },
+    recordBtwMessage: (input) => recordBtwMessage({ db }, input),
     footerDefaults: (channelId) => channelDefaults({ db, opencode }, channelId),
     footerModelLimit: async ({ directory, model, signal }) => {
       const catalog = await oc({ opencode }, 'model.list', (client) => client.model.list({ location: { directory } }, { signal }))
@@ -236,6 +239,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     supervised: lock.supervised,
     token: options.token,
     appId: options.appId,
+    machine: options.machine ?? defaultMachineName(),
     opencodeDbFile: options.opencodeDbFile,
     transcriptionBaseUrls: options.transcriptionBaseUrls ?? {},
     asrAutoStart: options.asrAutoStart ?? false,
@@ -247,7 +251,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     disabledPrompt: options.disabledPrompt ?? [],
     coordinatorDefault: options.coordinator ?? false,
     warmupTimers: options.warmupTimers ?? null,
-    features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, ingress },
+    features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress },
   }
   const scheduler = createScheduler({
     bot,

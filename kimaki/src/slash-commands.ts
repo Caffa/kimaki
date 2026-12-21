@@ -57,11 +57,11 @@ import { oc, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { createLoginRoutes } from './commands/login-commands.ts'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { mcpRoutes } from './commands/mcp-commands.ts'
-import { applyAgent, createPreferenceRoutes, switchModel, variantChoices, variantModel } from './commands/preference-commands.ts'
+import { applyAgent, createPreferenceRoutes, variantChoices, variantModel } from './commands/preference-commands.ts'
 import { sessionRoutes } from './commands/session-commands.ts'
 import { SKIPPED_COMMANDS, threadRoutes } from './commands/thread-commands.ts'
 import { worktreeRoutes } from './commands/worktree-commands.ts'
-import { ConfigError } from './errors.ts'
+import { ConfigError, OpenCodeError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
 import { canUseKimaki, voiceRetryRoutes } from './ingress.ts'
 import {
@@ -81,7 +81,7 @@ import { dispatch } from './prompt.ts'
 import { createQuestionHandlers } from './questions.ts'
 import type { Route } from './routes.ts'
 import { taskRoutes } from './scheduler.ts'
-import { catalogReady, startSession } from './sessions.ts'
+import { catalogReady, startSession, switchModel } from './sessions.ts'
 
 const logger = createLogger('COMMANDS')
 
@@ -198,6 +198,12 @@ async function readCatalog(bot: Pick<Bot, 'opencode' | 'features'>, directory: s
   if (agents instanceof Error) return agents
   if (commands instanceof Error) return commands
   if (skills instanceof Error) return skills
+  // OpenCode evicts the global location after 60 idle minutes (core/src/location-activity.ts) and a
+  // cold read can still be empty after catalogReady. Registering it would delete every shortcut, and
+  // creating them again burns Discord's 200 creates per day per guild. A loaded location always has a primary agent.
+  if (!agents.data.some((agent) => agent.mode !== 'subagent' && !agent.hidden)) {
+    return new OpenCodeError({ operation: `catalog read of ${directory} (not loaded yet: no primary agent)` })
+  }
   return { agents: agents.data, commands: commands.data, skills: skills.data.filter((skill) => !isBuiltinSkill(skill.id)) }
 }
 
@@ -672,7 +678,7 @@ async function sendInput(
     model = null,
   }: {
     interaction: ChatInputCommandInteraction
-    route: Exclude<Route, { kind: 'btw' | 'new-session' | 'queue' }>
+    route: Exclude<Route, { kind: 'btw' | 'fork' | 'new-session' | 'queue' }>
     echo: string
     // A model for this session only (`/<agent>-agent variant:`).
     model?: ModelChoice | null

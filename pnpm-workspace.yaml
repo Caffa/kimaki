@@ -1,3 +1,21 @@
 packages:
   - ./*
   - ./traforo/website
+
+allowBuilds:
+  '@discordjs/opus': true
+  '@opencode/cli': true
+  esbuild: true
+  sharp: true
+  workerd: true
+  '@prisma/engines': false
+  prisma: false
+  msgpackr-extract: false
+
+packageExtensions:
+  '@holocron.so/vite':
+    peerDependencies:
+      spiceflow: '*'
+  spiceflow:
+    peerDependencies:
+      vite: '*'

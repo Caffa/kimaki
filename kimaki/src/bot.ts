@@ -6,17 +6,20 @@
 // Also the small helpers most writers share: OpenCode calls with errore
 // wrapping, project and thread lookups, the session marker.
 
+import fs from 'node:fs'
 import type { JsonValue, SessionMetadata } from '@opencode/client'
 import { ChannelType, type Client, type TextChannel, type ThreadChannel } from 'discord.js'
 
 import type { AgentUi } from './agent-ui.ts'
 import type { Analytics } from './analytics.ts'
 import type { PromptSection } from './builtin-skills.ts'
+import type { CoordinatorNotes } from './coordinator.ts'
 import type { KimakiDb } from './db.ts'
 import type { EffectsRunner } from './effects.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import type { EventLoop } from './event-loop.ts'
 import type { Ingress } from './ingress.ts'
+import { createLogger } from './logger.ts'
 import type { OpenCodeClient, OpencodeConnection } from './opencode-server.ts'
 import type { Route } from './routes.ts'
 import type { Clock } from './scheduler.ts'
@@ -27,6 +30,8 @@ import { threadFollowers } from './session-events.ts'
 import type { ScheduledRun } from './system-prompt.ts'
 import type { TranscriptionBaseUrls } from './voice.ts'
 import type { RealtimeBaseUrls, VoiceCalls } from './voice-call.ts'
+
+const logger = createLogger('BOT')
 
 export type Author = { id: string; username: string }
 
@@ -46,6 +51,7 @@ export type BotFeatures = {
   waitForPlugin: PluginWait
   agentUi: AgentUi
   voiceCalls: VoiceCalls
+  coordinatorNotes: CoordinatorNotes
   ingress: Ingress
 }
 
@@ -68,6 +74,8 @@ export type Bot = {
   token: string
   // bot_tokens.app_id of these credentials: key of the global_models row.
   appId: string
+  // --machine-name, else the hostname: names this machine's "Kimaki <machine>" category.
+  machine: string
   // OpenCode's SQLite file, source of the ChatGPT credential for voice transcription.
   opencodeDbFile: string
   transcriptionBaseUrls: TranscriptionBaseUrls
@@ -116,6 +124,20 @@ export async function sessionDirectory(bot: Pick<Bot, 'opencode'>, sessionId: st
   const info = await oc(bot, 'read session directory', (client) => client.session.get({ sessionID: sessionId }))
   if (info instanceof Error) return info
   return info.location.directory
+}
+
+// The cwd a session can run in. A removed worktree leaves the session in a missing
+// folder, where every OpenCode location call fails ("Location not found"): move it
+// back to its project folder. OpenCode moves an idle session out of a missing folder at once.
+export async function workingDirectory(bot: Pick<Bot, 'opencode'>, { sessionId, projectDirectory }: { sessionId: string; projectDirectory: string }) {
+  const directory = await sessionDirectory(bot, sessionId)
+  if (directory instanceof Error || directory === projectDirectory) return directory
+  const exists = await fs.promises.stat(directory).then((stat) => stat.isDirectory(), () => false)
+  if (exists) return directory
+  logger.warn(`session ${sessionId} cwd ${directory} no longer exists, moving it to ${projectDirectory}`)
+  const moved = await oc(bot, 'session.move', (client) => client.session.move({ sessionID: sessionId, directory: projectDirectory }))
+  if (moved instanceof Error) return moved
+  return projectDirectory
 }
 
 // A project channel in coordinator mode: its /toggle-coordinator choice, else the default.
@@ -224,15 +246,30 @@ export async function globalModel(bot: Bot): Promise<DbError | ModelChoice | nul
   return model ? { ...model, variant: row?.variant ?? null } : null
 }
 
+// `provider/model`, or OpenCode's `provider/model#variant` (Model.Ref.parse in
+// @opencode/schema). An explicit `variant` wins over the `#variant` suffix.
 export function parseModel(value: string | null | undefined, variant: string | null | undefined) {
   if (!value) return null
   const slash = value.indexOf('/')
   if (slash <= 0) return null
-  return {
-    providerID: value.slice(0, slash),
-    id: value.slice(slash + 1),
-    ...(variant && { variant }),
+  const hash = value.indexOf('#', slash + 1)
+  const providerID = value.slice(0, slash)
+  const id = value.slice(slash + 1, hash === -1 ? undefined : hash)
+  const suffix = hash === -1 ? undefined : value.slice(hash + 1)
+  if (!id || providerID.includes('#') || (suffix !== undefined && (!suffix || suffix.includes('#')))) return null
+  const selected = variant || suffix
+  return { providerID, id, ...(selected && { variant: selected }) }
+}
+
+// `--model provider/model[#variant]` and `--variant` of `kimaki send` and routines.
+// Either can come alone: a variant without a model applies to the model the session would use.
+export function modelFlags({ model, variant }: { model?: string; variant?: string }) {
+  const parsed = model ? parseModel(model, null) : null
+  if (model && !parsed) return new ConfigError({ reason: 'Use --model provider/model or provider/model#variant' })
+  if (parsed?.variant && variant && parsed.variant !== variant) {
+    return new ConfigError({ reason: `--model ${model} and --variant ${variant} name different variants. Pass only one.` })
   }
+  return { model: parsed && { providerID: parsed.providerID, id: parsed.id }, variant: variant || parsed?.variant || null }
 }
 
 // What a thread name and an echo show for an input.

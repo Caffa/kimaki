@@ -16,10 +16,17 @@
 //          never text, banner or footer
 //
 // busy = root execution running OR any child running (29.2 #3). Typing
-// follows busy; the footer closes the root answer and counts background work.
+// follows busy or a running btw; the footer closes the root answer and counts background work.
+//
+// A thread also shows its btw sessions (`. btw`): forks of the root that answer
+// in the same thread while the root keeps running. Compact on purpose:
+//
+//   btw    answer text only, each part a Discord reply to the prompt's message,
+//          an error line when it fails; no banner, tool lines or footer
+//   its subagents and itself: questions and permissions, labelled "btw"
 
 import { ButtonStyle } from 'discord.js'
-import { produce, type Draft } from 'immer'
+import { castDraft, produce, type Draft } from 'immer'
 import { z } from 'zod'
 import type {
   FormInfo,
@@ -57,10 +64,10 @@ import {
   type ToolInput,
   type UiMessage,
 } from './format-parts.ts'
-import { IDLE_REPLY } from './plugin/coordinator.ts'
+import { IDLE_REPLY, splitReplies } from './plugin/coordinator.ts'
 import { closePermission, hydratePermissions, showPermission, STATUS, type PendingPermission } from './permissions.ts'
 import { closeForm, formatAnswer, hydrateForms, showForm, withAnswer, type PendingForm } from './questions.ts'
-import { cancelQueued, deliverQueued, enqueueInput, hydrateQueue, promoteQueued, queuedItems, type PendingInput } from './queue.ts'
+import { cancelQueued, deliverQueued, enqueueInput, hydrateQueue, promoteQueued, promptFields, queuedItems, type PendingInput } from './queue.ts'
 
 export type Turn = {
   startedAt: number
@@ -70,7 +77,7 @@ export type Turn = {
   tokens: number
   // `kimaki sleep` ran in this turn: the session wakes later, so the footer is silent.
   slept: boolean
-  // Discord message the next answer text replies to (a coordinator prompt, queue.ts). Taken by the first text.
+  // Discord message every answer text without a <reply-to> tag replies to (a coordinator prompt, queue.ts).
   replyTo: string | null
   // The current answer posted model text. A coordinator answer without it gets no footer.
   texted: boolean
@@ -104,6 +111,17 @@ export type ToolCall = {
   // Code Mode `execute`: an inner shell call is running.
   innerShell: boolean
   shell: { id: string | null; description: string } | null
+}
+
+// A btw session of the thread (sessions.ts askBtw).
+export type Btw = {
+  // Its user inbox items not delivered yet: the Discord message each one came from, or the echo of one without.
+  pending: Readonly<Record<string, { messageId: string | null; echo: string | null }>>
+  // Discord message the current answer replies to: the prompt it runs now.
+  replyTo: string | null
+  running: boolean
+  // Its subagent sessions (any depth): only their questions and permissions show.
+  children: readonly string[]
 }
 
 export type ThreadView = {
@@ -141,6 +159,8 @@ export type ThreadView = {
   // Questions and permission requests waiting for the user (root and children).
   forms: Readonly<Record<string, PendingForm>>
   permissions: Readonly<Record<string, PendingPermission>>
+  // btw sessions answering in this thread, by session ID.
+  btws: Readonly<Record<string, Btw>>
 }
 
 export type UploadFile = { path: string; name: string; size: number }
@@ -153,7 +173,8 @@ export type Effect =
   | { type: 'send'; text: string; notify?: boolean; echo?: boolean; echoPlain?: boolean }
   // Model markdown, rendered and split by the executor.
   // `replyTo`: the first message replies to this Discord message.
-  | { type: 'markdown'; text: string; blankLineBefore: boolean; replyTo: string | null }
+  // `btw`: a btw session's answer; the executor records the posted messages for replies (btw_messages).
+  | { type: 'markdown'; text: string; blankLineBefore: boolean; replyTo: string | null; btw?: string }
   | { type: 'typing'; on: boolean }
   // Files from `kimaki upload-to-discord` (never from the reducer). `settle`
   // answers the waiting CLI call: the Discord URL of each file once posted, or why not.
@@ -193,8 +214,10 @@ export type KimakiEvent =
   | { type: 'kimaki.command'; text: string; username: string; messageId: string | null; echo: string | null }
   // session.command failed, so no prompt follows.
   | { type: 'kimaki.command-failed' }
-  // A session found by walking parentID after a bot restart.
-  | { type: 'kimaki.child'; sessionId: string; agent: string }
+  // A session found by walking parentID after a bot restart. `parentId`: its parent, the root, a btw or a child.
+  | { type: 'kimaki.child'; sessionId: string; agent: string; parentId: string }
+  // A btw session answers in this thread from now on (bound before its first prompt).
+  | { type: 'kimaki.btw'; sessionId: string }
   // History of a resumed or forked session, oldest first, then a closing note.
   | { type: 'kimaki.replay'; messages: readonly SessionMessageInfo[]; note: string }
   // After a (re)connect: which sessions of the thread run, and what they wait on.
@@ -240,12 +263,15 @@ export function emptyView({
   directory,
   isNew,
   coordinator,
+  btws = [],
 }: {
   sessionId: string
   channelId: string
   directory: string
   isNew: boolean
   coordinator: boolean
+  // btw sessions bound to this thread earlier (store `btws`).
+  btws?: readonly string[]
 }): ThreadView {
   return {
     sessionId,
@@ -266,6 +292,7 @@ export function emptyView({
     commandPending: null,
     forms: {},
     permissions: {},
+    btws: Object.fromEntries(btws.map((id) => [id, newBtw()])),
   }
 }
 
@@ -273,8 +300,17 @@ function newTurn(startedAt: number): Turn {
   return { startedAt, model: null, agent: null, tokens: 0, slept: false, replyTo: null, texted: false }
 }
 
+function newBtw(): Btw {
+  return { pending: {}, replyTo: null, running: false, children: [] }
+}
+
+// The root session's own run or a subagent of it. A btw does not count: the root's queue and footer ignore it.
 export function isBusy(view: ThreadView): boolean {
   return view.turn !== null || Object.values(view.children).some((child) => child.running)
+}
+
+function isActive(view: ThreadView): boolean {
+  return isBusy(view) || Object.values(view.btws).some((btw) => btw.running)
 }
 
 function waitsForUser(view: ThreadView): boolean {
@@ -283,7 +319,20 @@ function waitsForUser(view: ThreadView): boolean {
 
 // Typing stops while the agent waits for the user (spec 6.6).
 function isTyping(view: ThreadView): boolean {
-  return isBusy(view) && !waitsForUser(view)
+  return isActive(view) && !waitsForUser(view)
+}
+
+// The btw a session belongs to: the btw itself or one of its subagents.
+function btwOf(view: Pick<ThreadView, 'btws'>, sessionId: string): string | null {
+  if (view.btws[sessionId]) return sessionId
+  return Object.entries(view.btws).find(([, btw]) => btw.children.includes(sessionId))?.[0] ?? null
+}
+
+// A session and its subagents: what a steer of it may cancel (prompt.ts cancelPendingUi).
+export function sessionTree(view: ThreadView, sessionId: string): ReadonlySet<string> {
+  const btw = view.btws[sessionId]
+  if (btw) return new Set([sessionId, ...btw.children])
+  return new Set([view.sessionId, ...Object.keys(view.children)])
 }
 
 // Typing of one conversation across all views: a coordinator (a view whose channel
@@ -292,7 +341,7 @@ function isTyping(view: ThreadView): boolean {
 export function conversationTyping({ threads, threadId }: { threads: Readonly<Record<string, ThreadView>>; threadId: string }): boolean {
   const view = threads[threadId]
   if (!view || waitsForUser(view)) return false
-  if (isBusy(view)) return true
+  if (isActive(view)) return true
   if (!view.coordinator) return false
   return workersTyping({ threads, channelId: threadId })
 }
@@ -404,6 +453,8 @@ function applyOpencode({ draft, event, prefs, emit }: Context & { event: V2Event
   if (event.type === 'session.created') {
     const { sessionID, parentID } = event.data
     if (!parentID || draft.children[sessionID]) return
+    const btw = btwOf(draft, parentID)
+    if (btw) return addBtwChild(draft, { btw, sessionId: sessionID })
     if (parentID !== draft.sessionId && !draft.children[parentID]) return
     draft.children[sessionID] = { agent: event.data.agent ?? 'subagent', description: '', background: false, running: false }
     // A subagent command prompts its child, never the root.
@@ -416,14 +467,11 @@ function applyOpencode({ draft, event, prefs, emit }: Context & { event: V2Event
   }
   const sessionId = eventSessionId(event)
   if (!sessionId) return
+  const btw = btwOf(draft, sessionId)
   const child = draft.children[sessionId]
-  if (sessionId !== draft.sessionId && !child) return
-  // Questions and permissions of subagents show in this thread too.
-  const label = child?.agent ?? null
-  if (event.type === 'session.inbox.enqueued' && event.data.item.type === 'synthetic') {
-    const metadata = event.data.item.payload.metadata ?? {}
-    return finishShell({ draft, prefs, emit, metadata, label, render: !child?.background })
-  }
+  if (!btw && sessionId !== draft.sessionId && !child) return
+  // Questions and permissions of subagents and btws show in this thread too.
+  const label = btw ? 'btw' : (child?.agent ?? null)
   switch (event.type) {
     case 'form.created':
       return showForm({ draft, emit, form: event.data.form, label })
@@ -436,8 +484,63 @@ function applyOpencode({ draft, event, prefs, emit }: Context & { event: V2Event
     case 'permission.replied':
       return closePermission({ draft, emit, requestID: event.data.requestID, status: STATUS[event.data.reply] })
   }
+  // The subagents of a btw show nothing else.
+  if (btw) return btw === sessionId ? applyBtw({ draft, emit, event, btwId: btw }) : undefined
+  if (event.type === 'session.inbox.enqueued' && event.data.item.type === 'synthetic') {
+    const metadata = event.data.item.payload.metadata ?? {}
+    return finishShell({ draft, prefs, emit, metadata, label, render: !child?.background })
+  }
   if (child) return applyChild({ draft, prefs, emit, event, child })
   applyRoot({ draft, prefs, emit, event })
+}
+
+function addBtwChild(draft: Draft<ThreadView>, { btw, sessionId }: { btw: string; sessionId: string }) {
+  const entry = draft.btws[btw]
+  if (entry && !entry.children.includes(sessionId)) entry.children.push(sessionId)
+}
+
+// A btw session's own events: its answer text as replies to the prompt it runs, an error when it fails.
+function applyBtw({ draft, emit, event, btwId }: Pick<Context, 'draft' | 'emit'> & { event: V2Event; btwId: string }) {
+  const btw = draft.btws[btwId]
+  if (!btw) return
+  switch (event.type) {
+    case 'session.inbox.enqueued': {
+      const { item, inboxID } = event.data
+      if (item.type !== 'user') return
+      const { messageId, echo } = promptFields({ payload: item.payload, channelId: draft.channelId })
+      btw.pending[inboxID] = { messageId, echo }
+      return
+    }
+    // Each prompt the btw takes gets its own replies. One without a Discord message (CLI) shows its echo instead.
+    case 'session.inbox.delivered': {
+      const item = btw.pending[event.data.inboxID]
+      if (!item) return
+      delete btw.pending[event.data.inboxID]
+      btw.replyTo = item.messageId
+      if (!item.messageId && item.echo) emit({ type: 'send', text: item.echo, echo: true })
+      return
+    }
+    case 'session.inbox.cancelled':
+      delete btw.pending[event.data.inboxID]
+      return
+    case 'session.execution.started':
+      btw.running = true
+      return
+    case 'session.text.ended':
+      // A fork of a coordinator keeps its habits: <reply-to> tags and IDLE are dropped, every part replies to the prompt.
+      for (const part of splitReplies(event.data.text)) {
+        if (part.text !== IDLE_REPLY) emit({ type: 'markdown', text: part.text, blankLineBefore: false, replyTo: btw.replyTo, btw: btwId })
+      }
+      return
+    case 'session.execution.succeeded':
+    case 'session.execution.interrupted':
+      btw.running = false
+      return
+    case 'session.execution.failed':
+      btw.running = false
+      emit({ type: 'send', text: formatError(`btw failed: ${event.data.error.message}`), notify: true })
+      return
+  }
 }
 
 function applyRoot(context: Context & { event: V2Event }) {
@@ -494,17 +597,15 @@ function applyRoot(context: Context & { event: V2Event }) {
       return
     }
     case 'session.text.ended': {
-      const text = event.data.text.trim()
       // A coordinator turn with nothing for the user (a note, a started worker) answers IDLE_REPLY: Discord shows nothing.
-      if (!text || text === IDLE_REPLY) return
-      const replyTo = draft.turn?.replyTo ?? null
-      // The reply header already sets the text apart from the tool lines above.
-      emit({ type: 'markdown', text, blankLineBefore: draft.lastKind === 'tool' && !replyTo, replyTo })
-      if (draft.turn) {
-        draft.turn.replyTo = null
-        draft.turn.texted = true
+      for (const part of splitReplies(event.data.text).filter((candidate) => candidate.text !== IDLE_REPLY)) {
+        // A <reply-to> tag picks the message a part answers; every other part replies to the turn's prompt.
+        const replyTo = part.replyTo ?? draft.turn?.replyTo ?? null
+        // The reply header already sets the text apart from the tool lines above.
+        emit({ type: 'markdown', text: part.text, blankLineBefore: draft.lastKind === 'tool' && !replyTo, replyTo })
+        if (draft.turn) draft.turn.texted = true
+        draft.lastKind = 'text'
       }
-      draft.lastKind = 'text'
       return
     }
     case 'session.retry.scheduled':
@@ -738,12 +839,20 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       for (const effect of replayEffects({ messages: event.messages, prefs, note: event.note })) emit(effect)
       draft.lastKind = null
       return
-    case 'kimaki.child':
+    case 'kimaki.child': {
+      const btw = btwOf(draft, event.parentId)
+      if (btw) return addBtwChild(draft, { btw, sessionId: event.sessionId })
       draft.children[event.sessionId] ??= { agent: event.agent, description: '', background: false, running: false }
+      return
+    }
+    case 'kimaki.btw':
+      draft.btws[event.sessionId] ??= castDraft(newBtw())
       return
     case 'kimaki.job': {
       // The only start signal for shells of `execute` scripts. Their finish notice removes them (finishShell).
       const { job } = event
+      // A btw's shells never show: its finish notice is not rendered either (applyBtw).
+      if (btwOf(draft, job.sessionID)) return
       if (job.kind === 'shell' && job.status === 'running' && job.shellID) draft.shells[job.shellID] ??= null
       return
     }
@@ -753,6 +862,7 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       // Executions that started or ended while disconnected. Their footer is lost.
       const active = new Set(event.activeSessionIds)
       for (const [id, child] of Object.entries(draft.children)) child.running = active.has(id)
+      for (const [id, btw] of Object.entries(draft.btws)) btw.running = active.has(id)
       const activeShells = new Set(event.activeShellIds)
       for (const id of Object.keys(draft.shells)) {
         if (!activeShells.has(id)) delete draft.shells[id]
@@ -764,8 +874,9 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       for (const session of event.sessions) {
         const isRoot = session.sessionId === draft.sessionId
         const child = draft.children[session.sessionId]
-        if (!isRoot && !child) continue
-        const label = child?.agent ?? null
+        const btw = btwOf(draft, session.sessionId)
+        if (!isRoot && !child && !btw) continue
+        const label = btw ? 'btw' : (child?.agent ?? null)
         if (session.inbox) hydrateQueue({ draft, emit, inbox: session.inbox })
         hydrateForms({ draft, emit, sessionId: session.sessionId, forms: session.forms, label })
         hydratePermissions({ draft, emit, sessionId: session.sessionId, requests: session.permissions, label })
@@ -790,7 +901,11 @@ export function replayEffects({
   const blocks = messages.flatMap((message): Block[] => {
     if (message.type !== 'assistant') return []
     return message.content.flatMap((part): Block[] => {
-      if (part.type === 'text') return part.text.trim() ? [{ kind: 'text', text: part.text.trim() }] : []
+      if (part.type === 'text') {
+        // A replay posts no replies: only the tags go.
+        const text = splitReplies(part.text).map((reply) => reply.text).join('\n\n')
+        return text ? [{ kind: 'text', text }] : []
+      }
       if (part.type !== 'tool' || part.state.status === 'streaming') return []
       const { input, metadata } = part.state
       const call = { name: part.name, input }

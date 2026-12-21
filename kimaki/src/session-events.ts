@@ -19,6 +19,7 @@ import type { OpenCodeClient, SessionMetadata, V2Event } from '@opencode/client'
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError, OpenCodeError } from './errors.ts'
 import { createLogger } from './logger.ts'
+import { localTimestamp } from './system-prompt.ts'
 import type { ThreadEvent } from './thread-reducer.ts'
 
 const logger = createLogger('EVENTS')
@@ -147,12 +148,14 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatTokens(tokens: number): string {
-  return tokens < 1_000 ? String(tokens) : `${Math.round(tokens / 1_000)}k`
+  if (tokens < 1_000) return String(tokens)
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}k`
+  return `${Number((tokens / 1_000_000).toFixed(1))}M`
 }
 
-export type SessionUsage = { contextTokens: number; runMs: number | null; endedAt: number }
+export type SessionUsage = { contextTokens: number; runMs: number | null; endedAt: number; model: { providerID: string; id: string } | null }
 
-// Context size of the latest step, length of the latest run and when it ended. Oldest-first input.
+// Context size and model of the latest step, length of the latest run and when it ended. Oldest-first input.
 // Agents use it to judge if a follow-up would rewrite a big, expired prompt cache.
 export function sessionUsage(messages: readonly Message[]): SessionUsage | null {
   const lastIndex = messages.findLastIndex((message) => message.type === 'assistant')
@@ -165,13 +168,14 @@ export function sessionUsage(messages: readonly Message[]): SessionUsage | null 
   const before = messages.slice(0, lastIndex)
   const start = before.findLast((message) => message.type === 'user') ?? before.findLast((message) => message.type === 'synthetic')
   const endedAt = last.time.completed ?? last.time.created
-  return { contextTokens, runMs: start ? endedAt - start.time.created : null, endedAt }
+  const model = step?.type === 'assistant' ? { providerID: step.model.providerID, id: step.model.id } : null
+  return { contextTokens, runMs: start ? endedAt - start.time.created : null, endedAt, model }
 }
 
 function usageLine(usage: SessionUsage | null, now: number): string {
   if (!usage) return ''
   const run = usage.runMs === null ? '' : `, last run took ${formatDuration(usage.runMs)}`
-  return `\n\ncontext: ${formatTokens(usage.contextTokens)} tokens${run}, last active ${formatDuration(now - usage.endedAt)} ago (${new Date(usage.endedAt).toISOString()})`
+  return `\n\ncontext: ${formatTokens(usage.contextTokens)} tokens${run}, last active ${formatDuration(now - usage.endedAt)} ago (${localTimestamp(usage.endedAt)})`
 }
 
 // The text of the last assistant message that has text, like OpenCode's
@@ -192,15 +196,33 @@ export function threadFollowers(metadata: SessionMetadata | undefined): string[]
   return Array.isArray(followers) ? followers.filter((id): id is string => typeof id === 'string') : []
 }
 
-// For whoever reads the answer of a thread the user follows (coordinator note, `kimaki send --wait`
-// output): the user already read it in Discord, so a reply that repeats it shows it twice.
-export function shownToUserNotice(metadata: SessionMetadata | undefined): string | null {
+// The session's thread and its followers. Who of them still reads it is checked just in time (`threadReaders` in coordinator.ts).
+export function followedThread(metadata: SessionMetadata | undefined): { threadId: string; followers: string[] } | null {
   const threadId: unknown = Object(metadata?.['kimaki'])['threadId']
-  if (typeof threadId !== 'string' || threadFollowers(metadata).length === 0) return null
+  const followers = threadFollowers(metadata)
+  return typeof threadId === 'string' && followers.length > 0 ? { threadId, followers } : null
+}
+
+// Followers split by a Discord check when the answer is read: `members` are still in the thread,
+// `left` are not (they left it, or were removed). A follower whose check failed is in neither.
+export type ThreadReaders = { threadId: string; members: readonly string[]; left: readonly string[] }
+
+// For whoever reads the answer of a followed thread (coordinator note, `kimaki send --wait` output).
+// A member already read it in Discord, so a reply that repeats it shows it twice. A follower who
+// left reads it only through that reply.
+export function readersNotice({ threadId, members, left }: ThreadReaders): string | null {
+  if (members.length > 0) {
+    return [
+      `<shown-to-user threadID="${threadId}">`,
+      `The user follows this thread in Discord and already read this answer there. Do not repeat or summarize it in your reply. Link the thread <#${threadId}> instead, and only when you have something new to add.`,
+      '</shown-to-user>',
+    ].join('\n')
+  }
+  if (left.length === 0) return null
   return [
-    `<shown-to-user threadID="${threadId}">`,
-    `The user follows this thread in Discord and already read this answer there. Do not repeat or summarize it in your reply. Link the thread <#${threadId}> instead, and only when you have something new to add.`,
-    '</shown-to-user>',
+    `<user-left-thread threadID="${threadId}">`,
+    `The user is no longer a member of this thread: they did not read this answer in Discord and get it only from you. Report it to them in a few plain sentences, with the thread link <#${threadId}> once.`,
+    '</user-left-thread>',
   ].join('\n')
 }
 
@@ -250,7 +272,7 @@ function renderAnswers({ session, messages, usage = '' }: { session: Pick<Sessio
   // A turn without an answer yet (running, or waiting on a question): show its tool calls.
   if (turn.length > 0 && !finalAnswer(turn)) blocks.push(...turn.map((message) => renderMessage(message, {})))
   else flush()
-  const more = `Only prompts and final answers are shown. Every tool call and the reasoning: kimaki session read ${session.id} --thinking`
+  const more = `Only prompts and final answers are shown. Every tool call: kimaki session read ${session.id} --full`
   return [title, ...blocks, more].join('\n\n')
 }
 

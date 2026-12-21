@@ -14,13 +14,14 @@ import { Duration, Option, Schema } from 'effect'
 import { z } from 'zod'
 
 import { parseButton } from './agent-ui.ts'
-import { fetchConversation, isCoordinatorChannel, oc, parseModel, projectOf, type Bot } from './bot.ts'
+import { fetchConversation, isCoordinatorChannel, modelFlags, oc, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { credential, loginCli } from './commands/login-commands.ts'
+import { threadReaders } from './coordinator.ts'
 import { setChannelAgent, setChannelModel, setGlobalModel, setVerbosity } from './commands/preference-commands.ts'
 import { channelWorktrees, manageWorktree, newWorktree, setAutoWorktrees } from './commands/worktree-commands.ts'
 import { ConfigError, DbError, DiscordError, FilesystemError, OpenCodeUnavailableError } from './errors.ts'
 import { RESTART_EXIT_CODE } from './lock-server.ts'
-import { abort, cancelQueuedPrompt, clearQueue, send, shell, upload } from './prompt.ts'
+import { abort, cancelQueuedPrompt, clearQueue, interrupt, send, shell, upload } from './prompt.ts'
 import { createTask, deleteTask, editTask, runTaskNow } from './scheduler.ts'
 import * as schema from './schema.ts'
 import { channelForDirectory, channelForSession, fork, resume, sessionCwd } from './sessions.ts'
@@ -75,7 +76,9 @@ const sendFields = {
   project: text('project').optional(),
   name: text('name').optional(),
   agent: text('agent').optional(),
+  // `provider/model` or `provider/model#variant`; `variant` alone keeps the model the session would use.
   model: text('model').optional(),
+  variant: text('variant').optional(),
   // One ID or several (`--user` is repeatable); every user is added to the thread, the first is the author.
   user: z.union([text('user').transform((id) => [id]), z.array(text('user'), { error: 'user must be a string or a list of strings' })]).optional(),
   cwd: text('cwd').optional(),
@@ -158,6 +161,14 @@ async function clearGlobalModel(bot: Bot) {
   return { cleared: true }
 }
 
+// `kimaki channel model provider/model[#variant] [--variant name]`.
+function savedModel(input: { model?: string; variant?: string }): ConfigError | ModelChoice {
+  const flags = modelFlags(input)
+  if (flags instanceof Error) return flags
+  if (!flags.model) return new ConfigError({ reason: 'Use provider/model' })
+  return { ...flags.model, variant: flags.variant }
+}
+
 const invalidChannelValue = 'Invalid channel action or value'
 
 const worktreeOperation = z.object({
@@ -185,14 +196,24 @@ const sessionTarget = {
   threadId: text('threadId').optional(),
 }
 
+// `sessionId` is the thread's root. `btw`: the input named a btw session of that thread
+// (an agent in a btw calls `kimaki` with its own session ID); actions on it must not touch the root.
 function localSession(bot: Bot, input: { sessionId?: string; threadId?: string }) {
-  const { sessionThreads, roots } = bot.store.getState()
+  const { sessionThreads, roots, btws } = bot.store.getState()
   const threadId = input.threadId ?? (input.sessionId ? sessionThreads[input.sessionId] : undefined)
   const sessionId = threadId ? roots[threadId] : undefined
   if (!threadId || !sessionId) return new ConfigError({ reason: 'No local session. Pass a session ID, thread ID or thread URL.' })
   if (!bot.opencode.endpoint) return new OpenCodeUnavailableError({ reason: 'not connected' })
-  return { threadId, sessionId }
+  const btw = input.sessionId && btws[input.sessionId] === threadId ? input.sessionId : null
+  return { threadId, sessionId, btw }
 }
+
+// A prompt for the session the target names: a btw continues as a btw, else the thread's root.
+function sendTo(bot: Bot, target: { threadId: string; btw: string | null }, prompt: string) {
+  return send(bot, target.btw ? { sessionId: target.btw, prompt } : { threadId: target.threadId, prompt })
+}
+
+const BTW_ROOT_ACTION = 'This acts on the main session of the thread, not on a btw session. Run it with the thread ID.'
 
 // A session ID as is (it can be a subagent), else the root session of the thread.
 function sessionOf(bot: Bot, input: { sessionId?: string; threadId?: string }) {
@@ -285,7 +306,7 @@ function coordinatorBusy(bot: Bot, sessionId: string): boolean {
   return view.coordinator && conversationTyping({ threads, threadId: channelId })
 }
 
-// The session's own run, also while it waits for the user: a compaction would queue behind it.
+// A background subagent can still be working after its root leaves session.active.
 function sessionRunning(bot: Bot, sessionId: string): boolean {
   const { sessionThreads, roots, threads } = bot.store.getState()
   const threadId = sessionThreads[sessionId]
@@ -357,10 +378,20 @@ export const lockRoutes = {
   'session.warmup': route({
     // directory: the plugin's location, whose config OpenCode's own warming reads.
     input: z.object({ sessionId: text('sessionId'), directory: z.string().optional() }),
-    run: async (bot, { sessionId, directory }) => {
+    run: async (bot, { sessionId, directory }, signal) => {
       const [sleeping, warmingMs] = await Promise.all([sleepsWarm(bot, sessionId), directory ? openCodeWarmingMs(bot, directory) : null])
       if (sleeping instanceof Error) return sleeping
-      return { busy: coordinatorBusy(bot, sessionId), sleeping, running: sessionRunning(bot, sessionId), warmingMs }
+      const { sessionThreads, roots } = bot.store.getState()
+      const channelId = sessionThreads[sessionId]
+      const finishing = !!channelId && roots[channelId] === sessionId && bot.features.coordinatorNotes.isFinishing(channelId)
+      const busy = finishing || coordinatorBusy(bot, sessionId)
+      const running = finishing || sessionRunning(bot, sessionId)
+      if (running) return { busy, sleeping, running, warmingMs }
+      // After the note is handed off, OpenCode reports the wake as active before the
+      // bot gets execution.started. Check after reading `finishing` to cover that gap.
+      const active = await oc(bot, 'session.active', (client) => client.session.active({ signal }))
+      if (active instanceof Error) return active
+      return { busy, sleeping, running: Object.hasOwn(active, sessionId), warmingMs }
     },
   }),
   restart: route({
@@ -404,12 +435,13 @@ export const lockRoutes = {
       sendAt: z.string({ error: 'sendAt must be a string' }).trim().optional(),
       agent: z.string({ error: 'agent must be a string' }).trim().optional(),
       model: z.string({ error: 'model must be a string' }).trim().optional(),
+      variant: z.string({ error: 'variant must be a string' }).trim().optional(),
       preRun: z.string({ error: 'preRun must be a string' }).trim().optional(),
       user: z.string({ error: 'user must be a string' }).trim().optional(),
       allowConcurrency: z.boolean({ error: 'allowConcurrency must be boolean' }).optional(),
     }, { error: 'Expected a routine edit object' }).superRefine((edit, ctx) => {
       if (Object.entries(edit).every(([key, value]) => key === 'id' || value === undefined)) {
-        ctx.addIssue({ code: 'custom', message: 'Pass at least one of --prompt, --send-at, --agent, --model, --pre-run, --allow-concurrency, --user' })
+        ctx.addIssue({ code: 'custom', message: 'Pass at least one of --prompt, --send-at, --agent, --model, --variant, --pre-run, --allow-concurrency, --user' })
         return
       }
       if (edit.prompt === '') ctx.addIssue({ code: 'custom', message: '--prompt cannot be empty' })
@@ -513,9 +545,9 @@ export const lockRoutes = {
       const channelId = await projectChannel(bot, input)
       if (channelId instanceof Error) return channelId
       if (input.clear || !input.model) return clearChannel(bot, { channelId, table: 'model' })
-      const model = parseModel(input.model, input.variant)
-      if (!model) return new ConfigError({ reason: 'Use provider/model' })
-      const saved = await setChannelModel(bot, { channelId, model: { ...model, variant: input.variant ?? null } })
+      const model = savedModel(input)
+      if (model instanceof Error) return model
+      const saved = await setChannelModel(bot, { channelId, model })
       if (saved instanceof Error) return saved
       return { model }
     },
@@ -525,9 +557,9 @@ export const lockRoutes = {
       .refine((input) => input.clear === true || input.model !== undefined, { error: invalidChannelValue }),
     run: async (bot, input) => {
       if (input.clear || !input.model) return clearGlobalModel(bot)
-      const model = parseModel(input.model, input.variant)
-      if (!model) return new ConfigError({ reason: 'Use provider/model' })
-      const saved = await setGlobalModel(bot, { model: { ...model, variant: input.variant ?? null } })
+      const model = savedModel(input)
+      if (model instanceof Error) return model
+      const saved = await setGlobalModel(bot, { model })
       if (saved instanceof Error) return saved
       return { model }
     },
@@ -574,6 +606,7 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
+      if (target.btw && input.directory) return new ConfigError({ reason: BTW_ROOT_ACTION })
       const thread = await fetchConversation(bot, target.threadId)
       if (thread instanceof Error) return thread
       return sessionCwd(bot, { conversation: thread, directory: input.directory })
@@ -585,8 +618,10 @@ export const lockRoutes = {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
       const title = input.text
-      const renamed = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: target.sessionId, title }))
+      const renamed = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: target.btw ?? target.sessionId, title }))
       if (renamed instanceof Error) return renamed
+      // A btw shares the thread of its root: the thread keeps the root's name.
+      if (target.btw) return { title }
       const thread = await fetchConversation(bot, target.threadId)
       if (thread instanceof Error) return thread
       // A coordinator channel keeps its project name.
@@ -609,11 +644,36 @@ export const lockRoutes = {
       return { archived: true }
     },
   }),
+  // Followers of a thread still in it (`kimaki session wait` output, coordinator.ts).
+  'thread.readers': route({
+    input: z.object({ threadId: text('threadId'), followers: z.array(text('followers'), { error: 'followers must be an array' }) }),
+    run: async (bot, input) => threadReaders(bot, input),
+  }),
+  // `kimaki thread remove-user`: the user leaves the thread's sidebar, and its answers reach them
+  // through the coordinator (`threadReaders` sees they left).
+  'thread.remove-user': route({
+    input: sessionInput({ userId: text('userId').transform((id) => id.replace(/[<@!>]/g, '')) }),
+    run: async (bot, { userId, ...input }) => {
+      const threadId = input.threadId ?? (input.sessionId ? bot.store.getState().sessionThreads[input.sessionId] : undefined)
+      if (!threadId) return new ConfigError({ reason: 'No local session. Pass a thread ID, thread URL or session ID.' })
+      const thread = await fetchConversation(bot, threadId)
+      if (thread instanceof Error) return thread
+      if (!thread.isThread()) return new ConfigError({ reason: 'Only threads have members to remove' })
+      const removed = await thread.members.remove(userId).catch((cause) => new DiscordError({ operation: `remove ${userId} from thread ${threadId}`, cause }))
+      if (removed instanceof Error) return removed
+      return { threadId, userId, removed: true }
+    },
+  }),
   'session.abort': route({
     input: sessionInput({}),
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
+      if (target.btw) {
+        const interrupted = await interrupt(bot, target.btw)
+        if (interrupted instanceof Error) return interrupted
+        return { cleared: [] }
+      }
       return abort(bot, { threadId: target.threadId })
     },
   }),
@@ -645,7 +705,7 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
-      return send(bot, { threadId: target.threadId, prompt: `/${input.text}${input.queue ? ' . queue' : ''}` })
+      return sendTo(bot, target, `/${input.text}${input.queue ? ' . queue' : ''}`)
     },
   }),
   'session.shell': route({
@@ -653,6 +713,7 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
+      if (target.btw) return new ConfigError({ reason: BTW_ROOT_ACTION })
       const started = shell(bot, { ...target, command: input.text })
       if (started instanceof Error) return started
       return { started: true }
@@ -663,7 +724,7 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
-      return send(bot, { threadId: target.threadId, prompt: `${input.text}. btw` })
+      return sendTo(bot, target, `${input.text}. btw`)
     },
   }),
   'queue.add': route({
@@ -671,7 +732,7 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
-      return send(bot, { threadId: target.threadId, prompt: `${input.text}. queue` })
+      return sendTo(bot, target, `${input.text}. queue`)
     },
   }),
   'queue.list': route({

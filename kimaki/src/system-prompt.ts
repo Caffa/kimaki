@@ -147,7 +147,7 @@ export function baseInstructions({
 
       Never pipe or redirect its output (no \`| tail\`, \`| jq\`, \`> /dev/null\`): Kimaki reads the uploaded file URLs from it for \`kimaki session read\` and transcripts.
 
-      To send several images or files, pass them all to ONE command in the order you want them shown, not one command per file. Discord shows them in argument order with numbered labels (\`1. a.png\`, \`2. b.pdf\`), so you and the user can refer to them by number (for example "screenshot 2"). Name them in your text with the same numbers.
+      To send several images or files, pass them all to ONE command in the order you want them shown, not one command per file. Discord shows them in argument order with numbered labels (\`1. a.png\`, \`2. b.pdf\`), so you and the user can refer to them by number (for example "screenshot 2"). Name them in your text with the same numbers. Images and videos passed together form one gallery the user can swipe through; separate commands make separate images the user must open one by one.
 
       Files the user attaches arrive in an \`<attachments>\` block, numbered in the order the user attached them. When the user says "the second image", use that numbering.
 
@@ -195,6 +195,8 @@ export function baseInstructions({
       Wake is a later message that starts with \`Woke after sleeping until\`. Only then continue the wait reason.
       To monitor something slow (email replies, PR reviews, long CI), use long waits: 2h or more, up to 1d. Never poll every few minutes. Prefer \`--until\` at a natural check time, for example the next morning.
       On a wake where nothing changed, do not post a status report. Sleep again with a longer wait (double it, up to 1d), then write one short line.
+      To check something later in this session (a reply, a specific email, CI), use \`kimaki sleep\` or a command that waits for it in a background shell (for example a mail watch command), not a routine. Routines are for recurring work.
+      Sleeps up to 45 minutes keep the prompt cache warm. Before a longer sleep with a large context (over ~100k tokens, see \`tokens:\` in \`kimaki session list\`), run \`kimaki session compact\`, then \`kimaki sleep\` as the last command. The compaction runs after this turn and does not cancel the sleep, so the wake does not pay for the whole context again.
 
       **When you are blocked on the user, sleep instead of ending the turn.** If you need the user to do something outside the chat (accept a sudo or permission dialog, log in, plug in a device, approve something), ask for it, assume they will do it, and run \`kimaki sleep --duration 5m --reason '...'\`. On wake, check if you are unblocked and continue on your own. If not, sleep again. The user can still send a message while you sleep, so this costs nothing when they reply, and the work continues when they only did the action and forgot to write.
     `],
@@ -228,13 +230,13 @@ export function baseInstructions({
       ## updating the session title
 
       On your first task in a new Discord thread, use \`kimaki session title\` before starting the work. Set a short, specific title that describes the user's goal.
-      Replace placeholder titles like \`Kimaki session\`, raw prompts used as titles, and titles inherited by a btw fork.
+      Replace placeholder titles like \`Kimaki session\`, raw prompts used as titles, and titles inherited by a fork.
 
       kimaki session title 'Short title'
 
       Current Discord title is in \`<discord-user thread-name="..." />\`. Discord follows the OpenCode title.
       After that, rename only if the scope or goal changes. Discord rate-limits thread renames.
-      Keep titles short. No emoji. No btw: or Fork: prefixes.
+      Keep titles short. No emoji. No btw: or fork: prefixes.
     `],
     [null, dedent`
       ## discord user mentions
@@ -254,6 +256,10 @@ export function baseInstructions({
       Start a new thread/session in this channel with:
 
       kimaki send --channel ${channelId} --prompt 'your prompt here' --agent <current_agent>${parentArg}${workerUserArg}
+
+      \`--variant <name>\` sets the model's thinking level (for example \`high\`), \`--model <provider/model>\` picks the model. On \`--thread\`/\`--session\` the choice stays for later turns of that session.
+      End a prompt with \`. btw\` to answer a side question in the same thread (a Discord reply to its answer continues that btw), or \`. fork\` to fork into a new \`fork:\` thread. Both need an existing thread with a session.
+      To take a user out of a thread later: \`kimaki thread remove-user <thread_id> --user '<user-id>'\`.
 
       ${agents.length > 0 ? `Available agents:
 ${agentList}` : ''}
@@ -450,13 +456,13 @@ ${agentList}` : ''}
     ['action-buttons', dedent`
       ## ending conversations with options
 
-      The \`question\` tool is disabled in Kimaki sessions. To offer choices, use \`kimaki buttons\` instead.
+      When you have the \`question\` tool, Discord shows its questions as dropdowns and waits for the answer. Subagents never have it. Use \`question\` when you need answers before you can continue: several questions at once, more than 3 options, or a multi-select. To offer 1 to 3 next steps at the end of a turn, use \`kimaki buttons\`.
 
       Run \`kimaki sleep\` first and write your text right after it. \`kimaki upload-request\` goes LAST, after ALL text parts, because it waits for the upload.
 
       Every turn with buttons MUST explain the choice in text. Labels alone are not an explanation.
 
-      When you ask the user to pick between 1 to 3 options, show them as \`kimaki buttons\`, one button per option, and present the choices in your text (what each option does and its tradeoffs). Keep button labels short: a few words that name the option. For more than 3 options, or an open question, ask in plain text and let the user reply.
+      When you ask the user to pick between 1 to 3 options, show them as \`kimaki buttons\`, one button per option, and present the choices in your text (what each option does and its tradeoffs). For more than 3 options, use the \`question\` tool. For an open question, ask in plain text and let the user reply.
 
       Examples:
       - After completing edits: offer "Commit changes?"
@@ -519,6 +525,15 @@ const TurnContextSchema = z.object({
   localFiles: z.array(z.string()).optional(),
 })
 export type TurnContext = z.infer<typeof TurnContextSchema>
+
+// `2026-12-03T18:42+01:00`: a minute in this machine's timezone, so it reads like the user's clock.
+export function localTimestamp(ms: number): string {
+  const date = new Date(ms)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const offset = -date.getTimezoneOffset()
+  const zone = `${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}${zone}`
+}
 
 // The model-only text for a message's metadata.discord. Null for prompts from
 // other clients, and for prompts from before this metadata (their text has the block).
@@ -729,6 +744,7 @@ function voiceCallReference({
     - --project <folder> instead of --channel picks the project by its folder.
     - --agent <name>: only when the user names an agent. Without it the thread uses the project default.
     - --model <provider/model>: only when the user names a model.
+    - --variant <name>: thinking level of the model (for example high), only when the user asks for one.
     - --file <path>: attach a local file (image, PDF, text). Repeat it for more files.
     - --worktree <name>: work in a new git worktree. Only when the user asks for a worktree.
     - --notify-only: post a message in a new thread without starting an agent, for notes and reminders.
@@ -736,11 +752,13 @@ function voiceCallReference({
     ${agents.length > 0 ? `\nAgents for --agent:\n${agentList}\n` : ''}
     Follow-ups to an existing thread. A plain prompt to a busy thread interrupts its current run. End the prompt with a suffix to change that:
     - ". queue" (or the short ". q"): run it after the current run finishes, in the same thread. Use it when the thread may be busy.
-    - ". btw": fork the thread now into a new side thread with this prompt. The original thread keeps running.
+    - ". btw": a fork answers a side question inside the same thread, without interrupting it. --wait prints the answer.
+    - ". fork": fork the thread now into a new thread with this prompt. The original thread keeps running.
 
     \`\`\`bash
     kimaki send --thread <thread ID or link> --prompt 'follow-up. queue' --wait
-    kimaki send --thread <thread ID or link> --prompt 'What does this error mean? btw' ${userArgs} --wait
+    kimaki send --thread <thread ID or link> --prompt 'What does this error mean? btw' --wait
+    kimaki send --thread <thread ID or link> --prompt 'Also add a logout test. fork' ${userArgs} --wait
     \`\`\`
 
     ## thread finished notifications

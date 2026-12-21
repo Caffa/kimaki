@@ -4,6 +4,7 @@
 import type { JsonValue, V2Event } from '@opencode/client'
 import { expect, test } from 'vitest'
 
+import { splitReplies } from './plugin/coordinator.ts'
 import { emptyView, reduce, shellCallShown, type ThreadEvent } from './thread-reducer.ts'
 import { DEFAULT_PREFS, effectLines, loadFixture, replay, rootSessionId } from './test/replay.ts'
 
@@ -498,6 +499,34 @@ test('coordinator: a prompt reply goes to its Discord message, a queued one gets
   expect(thread.filter((effect) => effect.type === 'markdown').map((effect) => effect.replyTo)).toEqual([null, null, null])
 })
 
+test('btw: each answer replies to the prompt it runs, no banner, tool lines, acks or footer; the root is untouched', () => {
+  let next = 101
+  const events = loadFixture('queue-plain.events.jsonl').map((event): V2Event => {
+    if (event.type !== 'session.inbox.enqueued' || event.data.item.type !== 'user') return event
+    // The last prompt came from `kimaki send`: no Discord message, an echo instead.
+    const discord = next === 103 ? { messageId: 'cli-uuid', echo: '-# » **CLI:** cherry please' } : { messageId: String(next) }
+    next++
+    const item = { ...event.data.item, payload: { ...event.data.item.payload, metadata: { discord } } }
+    return { ...event, data: { ...event.data, item } }
+  })
+  const btw = rootSessionId(events)
+  const view = emptyView({ sessionId: 'ses_root', channelId: 'channel', directory: '/project', isNew: true, coordinator: false, btws: [btw] })
+  const result = replay({ events, view })
+  expect(effectLines(result.effects)).toMatchInlineSnapshot(`
+    [
+      "[typing on]",
+      "[btw] [reply to 101] Done.",
+      "[btw] [reply to 102] apple",
+      "-# » **CLI:** cherry please",
+      "[btw] cherry",
+      "[typing off]",
+    ]
+  `)
+  expect(result.view.btws[btw]).toMatchObject({ running: false, pending: {} })
+  expect(result.view.turn).toBe(null)
+  expect(result.view.bannerPending).toBe(true)
+})
+
 test('snapshot marks an item promoted while disconnected as started, without an echo', () => {
   const events = loadFixture('queue-plain.events.jsonl')
   const index = events.findIndex((event) => event.type === 'session.inbox.enqueued' && event.data.item.delivery === 'queue')
@@ -592,4 +621,104 @@ test('shellCallShown: a shell inside execute counts while it runs, with no line 
   expect(shellCallShown(running.view, 'msg_b:call_inner')).toBe(false)
   const done = replay({ view: running.view, events: [progress('evt_done', [read, shellRow('completed')])] })
   expect(shellCallShown(done.view, inner)).toBe(false)
+})
+
+test('splitReplies: each tag at a line start begins a reply part; tags in code or mid-line stay as written', () => {
+  const inputs = [
+    '<reply-to message-id="123"/>Done.',
+    '<reply-to message-id="123"/>\n\nDone.\n\n<reply-to message-id="456"/>\n\nSecond.',
+    '\n  <reply-to message-id = \'123\' />\n\n# Report\nbody',
+    '<reply-to message-id="123"></reply-to>\nDone.',
+    'Intro.\n<reply-to message-id="1"/>First.\n<reply-to message-id="2"/>\nSecond.',
+    '<reply-to message-id="18957d82-602a-4e2b-b471-837730f3353f"/>Done.',
+    '<reply-to message-id="1"/>\n<reply-to message-id="2"/>Only the second.',
+    '<reply-to message-id="123"/>',
+    'Done. <reply-to message-id="123"/>',
+    '```\n<reply-to message-id="123"/>\n```\n<reply-to message-id="4"/>After code.',
+    '<reply-to id="123"/>Done.',
+  ]
+  expect(inputs.map((text) => splitReplies(text))).toMatchInlineSnapshot(`
+    [
+      [
+        {
+          "replyTo": "123",
+          "text": "Done.",
+        },
+      ],
+      [
+        {
+          "replyTo": "123",
+          "text": "Done.",
+        },
+        {
+          "replyTo": "456",
+          "text": "Second.",
+        },
+      ],
+      [
+        {
+          "replyTo": "123",
+          "text": "# Report
+    body",
+        },
+      ],
+      [
+        {
+          "replyTo": "123",
+          "text": "Done.",
+        },
+      ],
+      [
+        {
+          "replyTo": null,
+          "text": "Intro.",
+        },
+        {
+          "replyTo": "1",
+          "text": "First.",
+        },
+        {
+          "replyTo": "2",
+          "text": "Second.",
+        },
+      ],
+      [
+        {
+          "replyTo": null,
+          "text": "Done.",
+        },
+      ],
+      [
+        {
+          "replyTo": "2",
+          "text": "Only the second.",
+        },
+      ],
+      [],
+      [
+        {
+          "replyTo": null,
+          "text": "Done. <reply-to message-id="123"/>",
+        },
+      ],
+      [
+        {
+          "replyTo": null,
+          "text": "\`\`\`
+    <reply-to message-id="123"/>
+    \`\`\`",
+        },
+        {
+          "replyTo": "4",
+          "text": "After code.",
+        },
+      ],
+      [
+        {
+          "replyTo": null,
+          "text": "<reply-to id="123"/>Done.",
+        },
+      ],
+    ]
+  `)
 })

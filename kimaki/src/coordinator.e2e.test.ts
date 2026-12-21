@@ -11,6 +11,7 @@ import { send } from './prompt.ts'
 import { readSessionMarkdown } from './session-events.ts'
 import {
   TEST_USER_ID,
+  afterToolCall,
   isFooter,
   scriptedTurn,
   seedProjectChannel,
@@ -19,6 +20,7 @@ import {
   startTwin,
   tempDataDir,
   textParts,
+  toolParts,
   waitFor,
   waitForFooter,
   warmUp,
@@ -112,11 +114,13 @@ beforeAll(async () => {
         // A run the user started in a worker thread fails: the error wakes the coordinator.
         // A content policy error is not retried by OpenCode, so the run fails at once.
         { id: 'worker-fails', priority: 100, when: { latestUserTextIncludes: 'fail-marker' }, then: { parts: [{ type: 'error', error: { message: 'Request blocked by content filtering policy fail-error' } }] } },
-        // A run the coordinator did not prompt wakes it with no answer: it stays quiet. Below the
-        // specific markers, so a note promoted together with another prompt does not swallow it;
-        // above woken-by-fork, which matches any later note once the fork is in the history.
+        // A silent note of a run the coordinator did not prompt, when a step of a coordinator run
+        // takes it: it stays quiet. Below the specific markers, so a note promoted together with
+        // another prompt does not swallow it; above woken-by-fork, which matches any later note
+        // once the fork is in the history.
         { id: 'woken-by-other', priority: 315, when: { latestUserTextIncludes: 'prompt="other"' }, then: { parts: textParts('IDLE') } },
-        { id: 'woken-by-failure', priority: 370, when: { latestUserTextRegex: '<session-finished[^>]*state="error"' }, then: { parts: textParts('The worker failed, continuing it.') } },
+        // Anchored: the coordinator role text quotes this note shape too.
+        { id: 'woken-by-failure', priority: 370, when: { latestUserTextRegex: '^<session-finished[^>]*state="error"' }, then: { parts: textParts('The worker failed, continuing it.') } },
         { id: 'follow-up', priority: 100, when: { latestUserTextIncludes: 'follow-up-marker' }, then: { parts: textParts('Follow-up done.') } },
         { id: 'woken-by-follow-up', priority: 340, when: { latestUserTextRegex: '<session-finished[\\s\\S]*Follow-up done' }, then: { parts: textParts('The follow-up finished.') } },
         { id: 'fork', priority: 100, when: { latestUserTextIncludes: 'fork-marker' }, then: { parts: textParts('Fork job done.') } },
@@ -149,9 +153,8 @@ beforeAll(async () => {
         { id: 'recap-seen', priority: 200, when: { latestUserTextIncludes: 'recap-marker', rawPromptIncludes: 'side-marker' }, then: { parts: textParts('A side thread finished meanwhile.') } },
         { id: 'recap-unseen', priority: 150, when: { latestUserTextIncludes: 'recap-marker' }, then: { parts: textParts('Nothing new.') } },
         { id: 'woken', priority: 300, when: { latestUserTextIncludes: '<session-finished' }, then: { parts: textParts('The worker finished the job.') } },
-        // A thread the user follows: its answer is already in front of them, the coordinator stays quiet.
+        // A thread the user follows: its note is silent, the coordinator reads it at its next prompt.
         { id: 'followed-job', priority: 100, when: { latestUserTextIncludes: 'followed-job-marker' }, then: { parts: textParts('Followed job done.') } },
-        { id: 'woken-followed', priority: 360, when: { latestUserTextRegex: '<session-finished[\\s\\S]*Followed job done[\\s\\S]*<shown-to-user' }, then: { parts: textParts('IDLE') } },
         // `kimaki send --wait` for a thread the user follows: the output carries <shown-to-user>.
         ...scriptedTurn({
           marker: 'followed-wait-marker',
@@ -167,6 +170,17 @@ beforeAll(async () => {
           finalText: 'IDLE',
         }),
         { id: 'stale-wake', priority: 350, when: { latestUserTextIncludes: 'stale-wake-marker' }, then: { parts: textParts('Woke on the stale role text.') } },
+        // A worker whose <session-finished> note wakes the coordinator into a two-step run.
+        { id: 'role-worker', priority: 100, when: { latestUserTextIncludes: 'role-job-marker' }, then: { parts: textParts('Role job done role-job-answer.') } },
+        {
+          id: 'role-wake-tool',
+          priority: 380,
+          when: { latestUserTextIncludes: 'role-job-answer' },
+          then: { parts: toolParts({ toolCallId: 'call-role-wake', toolName: 'shell', input: { command: 'echo checked', description: 'Check the result', hasSideEffect: false } }) },
+        },
+        // Above the note matchers: the role text it gets quotes the note shapes.
+        { id: 'queued-role', priority: 390, when: { latestUserTextIncludes: 'queued-role-marker' }, then: { parts: textParts('Queued answer.') } },
+        { id: 'role-wake-final', priority: 381, when: afterToolCall({ marker: 'role-job-answer', toolCallId: 'call-role-wake' }), then: { parts: textParts('Role wake done.') } },
       ],
   })
   await seedProjectChannel({ dataDir, channelId: twin.channelId, guildId: twin.discord.guildId, directory: server.projectDirectory })
@@ -181,9 +195,20 @@ async function roleTexts(sessionID: string, tag = 'kimaki-coordinator'): Promise
   return [...messages.data].reverse().flatMap((message) => (message.type === 'synthetic' && message.text.includes(`<${tag}>`) ? [message.text] : []))
 }
 
+// Synthetic notes of the coordinator: those in its history (oldest first), then those still
+// pending in its inbox. A silent note stays pending until the next prompt promotes it.
+async function coordinatorNotes(sessionID: string): Promise<{ history: string[]; pending: string[] }> {
+  const client = await server.client()
+  const [messages, inbox] = await Promise.all([client.message.list({ sessionID, order: 'desc', limit: 30 }), client.session.inbox.list({ sessionID })])
+  return {
+    history: [...messages.data].reverse().flatMap((message) => (message.type === 'synthetic' ? [message.text] : [])),
+    pending: inbox.flatMap((item) => (item.type === 'synthetic' ? [item.payload.text] : [])),
+  }
+}
+
 // Token counts and run times differ between runs.
 function usageless(note: string): string {
-  return note.replace(/ context="[^"]+"/, ' context="N tokens"').replace(/ duration="[^"]+"/, ' duration="Ns"')
+  return note.replace(/ context="[^"]+"/, ' context="N tokens"').replace(/ duration="[^"]+"/, ' duration="Ns"').replace(/ ended="[^"]+"/, ' ended="T"')
 }
 
 afterAll(async () => {
@@ -288,14 +313,14 @@ test('a worker started with --parent-session gets a thread and wakes the coordin
   `)
 })
 
-test('a btw fork of a worker sent with --parent-session wakes the coordinator when done', async () => {
+test('a fork of a worker sent with --parent-session wakes the coordinator when done', async () => {
   const { discord, channelId } = twin
   const root = bot.store.getState().roots[channelId]!
   const worker = (await discord.channel(channelId).getThreads()).find((candidate) => candidate.name === 'Worker task')
   if (!worker) throw new Error('no Worker task thread')
   const footers = (await discord.channel(channelId).getMessages()).filter(isFooter).length
-  // What the coordinator runs: kimaki send --thread <worker> --prompt '... btw' --parent-session <coordinator>
-  const forked = await send(bot, { threadId: worker.id, prompt: 'fork-marker related job. btw', parentSessionId: root, senderSessionId: root })
+  // What the coordinator runs: kimaki send --thread <worker> --prompt '... fork' --parent-session <coordinator>
+  const forked = await send(bot, { threadId: worker.id, prompt: 'fork-marker related job. fork', parentSessionId: root, senderSessionId: root })
   if (forked instanceof Error) throw forked
   await waitForFooter({ discord, threadId: forked.threadId })
   await waitForFooter({ discord, threadId: channelId, count: footers + 1 })
@@ -332,7 +357,7 @@ test('session read lists the Discord URL of a file a worker uploaded; its note d
   const messages = await client.message.list({ sessionID: root, order: 'desc', limit: 10 })
   const note = messages.data.find((message) => message.type === 'synthetic' && message.text.includes('Screenshot task'))
   expect(note?.type === 'synthetic' && usageless(note.text.replaceAll(started.sessionId!, 'ses_worker').replaceAll(started.threadId, 'worker-thread'))).toMatchInlineSnapshot(`
-    "<session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Screenshot task" context="N tokens" duration="Ns" prompt="yours">
+    "<session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Screenshot task" context="N tokens" duration="Ns" ended="T" prompt="yours" wake="true">
     Took the screenshot.
     More: kimaki session read ses_worker
     The user sees nothing else about this. When it is work they asked for, a failure or a decision they must make, tell them the outcome in a few plain sentences, with the thread link <#worker-thread> once. Otherwise reply exactly IDLE.
@@ -356,23 +381,23 @@ test('session read lists the Discord URL of a file a worker uploaded; its note d
   `)
 })
 
-test('a worker the user follows (--user): its answer comes with <shown-to-user> in the note and the --wait output, and the coordinator posts nothing', async () => {
+test('a worker the user follows (--user): its answer comes with <shown-to-user> in a silent note and the --wait output, and the coordinator posts nothing', async () => {
   const { discord, channelId } = twin
   const root = bot.store.getState().roots[channelId]!
   const client = await server.client()
   const footers = () => discord.channel(channelId).getMessages().then((messages) => messages.filter(isFooter).length)
   const before = await footers()
-  // The newest <session-finished> note of a thread, once the coordinator has `count` of them and finished its wake.
-  const settledNote = (threadId: string, count: number) =>
-    waitFor({
-      label: `note ${count} of ${threadId}`,
-      check: async () => {
-        const messages = await client.message.list({ sessionID: root, order: 'desc', limit: 30 })
-        const notes = messages.data.flatMap((message) => (message.type === 'synthetic' && message.text.startsWith('<session-finished') && message.text.includes(threadId) ? [message.text] : []))
-        if (notes.length < count || root in (await client.session.active())) return null
-        return usageless(notes[0]!.replaceAll(threadId, 'worker-thread').replace(/ses_\w+/g, 'ses_worker'))
-      },
-    })
+  const isNoteOf = (threadId: string) => (text: string) => text.startsWith('<session-finished') && text.includes(threadId)
+  // The <session-finished> note of a thread, pending in the inbox: it starts no coordinator run.
+  const silentNote = async (threadId: string) => {
+    const note = await waitFor({ label: `silent note of ${threadId}`, check: async () => (await coordinatorNotes(root)).pending.find(isNoteOf(threadId)) ?? null })
+    for (let i = 0; i < 10; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect((await client.session.active())[root]).toBeUndefined()
+      expect((await coordinatorNotes(root)).pending.some(isNoteOf(threadId))).toBe(true)
+    }
+    return usageless(note.replaceAll(threadId, 'worker-thread').replace(/ses_\w+/g, 'ses_worker'))
+  }
 
   // What the coordinator runs: kimaki send --channel ... --user <id> --parent-session ...
   const started = await send(bot, { channelId, name: 'Followed task', prompt: 'followed-job-marker review it', user: [TEST_USER_ID], parentSessionId: root, senderSessionId: root })
@@ -385,14 +410,14 @@ test('a worker the user follows (--user): its answer comes with <shown-to-user> 
     Followed job done.
     -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*"
   `)
-  expect(await settledNote(started.threadId, 1)).toMatchInlineSnapshot(`
-    "<session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Followed task" context="N tokens" duration="Ns" prompt="yours">
+  expect(await silentNote(started.threadId)).toMatchInlineSnapshot(`
+    "<session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Followed task" context="N tokens" duration="Ns" ended="T" prompt="yours" wake="false">
     Followed job done.
     More: kimaki session read ses_worker
     <shown-to-user threadID="worker-thread">
     The user follows this thread in Discord and already read this answer there. Do not repeat or summarize it in your reply. Link the thread <#worker-thread> instead, and only when you have something new to add.
     </shown-to-user>
-    Check it against the goal and start the next step when it is not reached. Otherwise reply exactly IDLE.
+    This note did not wake you. Check it against the goal when it matters for what you do next.
     </session-finished>"
   `)
 
@@ -401,8 +426,8 @@ test('a worker the user follows (--user): its answer comes with <shown-to-user> 
   if (!screenshot) throw new Error('no Screenshot task thread')
   const followUp = await send(bot, { threadId: screenshot.id, prompt: 'followed-job-marker check it again', user: [TEST_USER_ID], senderSessionId: root })
   if (followUp instanceof Error) throw followUp
-  expect(await settledNote(screenshot.id, 2)).toContain(`<shown-to-user threadID="worker-thread">`)
-  // Both wakes answered IDLE: nothing new in the channel.
+  expect(await silentNote(screenshot.id)).toContain(`<shown-to-user threadID="worker-thread">`)
+  // No wake: nothing new in the channel.
   expect(await footers()).toBe(before)
 
   // A followed worker answered within `kimaki send --wait`: no note, the command output says the user saw it.
@@ -416,9 +441,14 @@ test('a worker the user follows (--user): its answer comes with <shown-to-user> 
   expect(output).toContain('<shown-to-user threadID=')
   await waitFor({ label: 'coordinator idle', check: async () => (root in (await client.session.active()) ? null : true) })
   expect(await footers()).toBe(before)
+  // The next prompt took both silent notes into the coordinator's history.
+  const notes = await coordinatorNotes(root)
+  expect(notes.pending).toEqual([])
+  expect(notes.history.filter(isNoteOf(started.threadId))).toHaveLength(1)
+  expect(notes.history.filter(isNoteOf(screenshot.id)).at(-1)).toContain('<shown-to-user')
 })
 
-test('a run the user prompts in a worker thread: a silent prompt note, then a short wake answered IDLE; a follow-up the coordinator sends wakes it with the answer', async () => {
+test('a run the user prompts in a worker thread: a silent prompt note, then a silent short note; a follow-up the coordinator sends wakes it with the answer', async () => {
   const { discord, channelId } = twin
   const root = bot.store.getState().roots[channelId]!
   const client = await server.client()
@@ -432,9 +462,10 @@ test('a run the user prompts in a worker thread: a silent prompt note, then a sh
   const notes = await waitFor({
     label: 'notes of the steered run',
     check: async () => {
-      const messages = await client.message.list({ sessionID: root, order: 'desc', limit: 30 })
-      const texts = [...messages.data].reverse().flatMap((message) => (message.type === 'synthetic' && message.text.includes(worker.id) ? [message.text] : []))
-      return texts.some((text) => text.startsWith('<session-finished')) ? texts : null
+      const { history, pending } = await coordinatorNotes(root)
+      // The note of the steered run is silent: it waits in the inbox.
+      if (!pending.some((text) => text.startsWith('<session-finished') && text.includes(worker.id))) return null
+      return [...history, ...pending].filter((text) => text.includes(worker.id))
     },
   })
   expect(notes.map((text) => usageless(text.replaceAll(worker.id, 'worker-thread').replace(/ses_\w+/g, 'ses_worker'))).join('\n\n')).toMatchInlineSnapshot(`
@@ -442,7 +473,7 @@ test('a run the user prompts in a worker thread: a silent prompt note, then a sh
     Your \`kimaki send\` started this thread, also when the command was interrupted or printed nothing. Never start it a second time: send new input to it as a follow-up (kimaki send --thread worker-thread).
     </session-started>
 
-    <session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Worker task" context="N tokens" duration="Ns" prompt="yours">
+    <session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Worker task" context="N tokens" duration="Ns" ended="T" prompt="yours" wake="true">
     Job done in the worker.
     More: kimaki session read ses_worker
     The user sees nothing else about this. When it is work they asked for, a failure or a decision they must make, tell them the outcome in a few plain sentences, with the thread link <#worker-thread> once. Otherwise reply exactly IDLE.
@@ -453,14 +484,15 @@ test('a run the user prompts in a worker thread: a silent prompt note, then a sh
     Also check the logs user-steer-marker
     </thread-prompt>
 
-    <session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Worker task" context="N tokens" duration="Ns" prompt="other">
+    <session-finished sessionID="ses_worker" threadID="worker-thread" state="completed" title="Worker task" context="N tokens" duration="Ns" ended="T" prompt="other" wake="false">
     More: kimaki session read ses_worker
-    You did not prompt this run: the user saw its answer in the thread. Read the session only when it changes what you do next, for example a step you planned after it. Otherwise reply exactly IDLE.
+    You did not prompt this run and it did not wake you: the user saw its answer in the thread. Read the session only when it changes what you do next, for example a step you planned after it.
     </session-finished>"
   `)
-  // Woken, but it answers IDLE: no new footer in the channel.
+  // Not woken: no coordinator run, no new footer in the channel.
   for (let i = 0; i < 10; i++) {
     await new Promise((resolve) => setTimeout(resolve, 20))
+    expect((await client.session.active())[root]).toBeUndefined()
     expect(await footers()).toBe(before)
   }
 
@@ -498,7 +530,7 @@ test('a worker run that fails wakes the coordinator, even when the user prompted
   const messages = await client.message.list({ sessionID: root, order: 'desc', limit: 20 })
   const note = messages.data.find((message) => message.type === 'synthetic' && message.text.includes('state="error"'))
   expect(note?.type === 'synthetic' && usageless(note.text.replaceAll(worker.id, 'worker-thread').replace(/ses_\w+/g, 'ses_worker'))).toMatchInlineSnapshot(`
-    "<session-finished sessionID="ses_worker" threadID="worker-thread" state="error" title="Worker task" context="N tokens" duration="Ns" prompt="other">
+    "<session-finished sessionID="ses_worker" threadID="worker-thread" state="error" title="Worker task" context="N tokens" duration="Ns" ended="T" prompt="other" wake="true">
     Request blocked by content filtering policy fail-error
     More: kimaki session read ses_worker
     This run stopped with an error before it finished. Read the session, then continue the work if it should go on: a follow-up to the thread when the error was temporary, or a new worker. Tell the user in a few plain sentences, with the thread link <#worker-thread> once, only when they must act or the work cannot go on. Otherwise reply exactly IDLE.
@@ -556,21 +588,16 @@ test('a user message interrupts a running kimaki send: the coordinator still kno
     label: 'interrupted worker thread',
     check: async () => (await discord.channel(channelId).getThreads()).find((candidate) => candidate.name === 'Interrupted task') ?? null,
   })
-  // The <session-started> note is queued while the coordinator's send still runs; OpenCode delivers
-  // it at the run's next step, when the --wait 5 shell returns (message.list shows it from then on).
-  // The late message is sent after that delivery, so its request folds the note and names the thread
-  // even though the send's own output was inconclusive about the worker.
-  // Matches this thread's id: older notes of earlier tests are still in the last few messages.
+  // The thread shows in Discord before the bot prompts it and sends the note: wait for the note, not only the thread.
+  const root = bot.store.getState().roots[channelId]!
   await waitFor({
-    label: 'session-started note',
+    label: 'session-started note of the interrupted worker',
     check: async () => {
-      const root = bot.store.getState().roots[channelId]!
-      const messages = await (await server.client()).message.list({ sessionID: root, order: 'desc', limit: 10 })
-      return messages.data.some((message) => message.type === 'synthetic' && message.text.startsWith('<session-started') && message.text.includes(thread.id)) || null
+      const { history, pending } = await coordinatorNotes(root)
+      return [...history, ...pending].some((text) => text.startsWith('<session-started') && text.includes(thread.id)) || null
     },
   })
-  // The worker still runs (it outlives the wait below), so this message reaches an idle coordinator:
-  // a fresh turn whose request carries the <session-started> note.
+  // The worker still runs and the shell call still waits for it: this message interrupts the call, its output is lost.
   await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'One more thing hello-marker late-marker' })
   // The late answer, then the worker ends and wakes the coordinator.
   await waitForFooter({ discord, threadId: channelId, count: footers + 2 })
@@ -596,7 +623,7 @@ test('a user message interrupts a running kimaki send: the coordinator still kno
   expect(request?.raw.split(thread.id).length).toBe(4)
 })
 
-test('another thread of the channel wakes the coordinator with a short note; it stays quiet', async () => {
+test('another thread of the channel adds a silent short note; the coordinator reads it at the next prompt', async () => {
   const { discord, channelId } = twin
   const footers = (await discord.channel(channelId).getMessages()).filter(isFooter)
   const started = await send(bot, { channelId, prompt: 'side-marker check something' })
@@ -605,13 +632,14 @@ test('another thread of the channel wakes the coordinator with a short note; it 
   const client = await server.client()
   const root = bot.store.getState().roots[channelId]!
   await waitFor({
-    label: 'note of the side thread in the coordinator',
-    check: async () => {
-      const messages = await client.message.list({ sessionID: root, order: 'desc', limit: 30 })
-      return messages.data.some((message) => message.type === 'synthetic' && message.text.includes(started.threadId) && message.text.includes('prompt="other"')) || null
-    },
+    label: 'silent note of the side thread in the coordinator inbox',
+    check: async () => (await coordinatorNotes(root)).pending.some((text) => text.includes(started.threadId) && text.includes('prompt="other" wake="false"')) || null,
   })
-  // Woken, but it answers IDLE: no new footer in the channel until the user writes.
+  // The note has the context size against the model's limit and the local end time.
+  const note = (await coordinatorNotes(root)).pending.find((text) => text.includes(started.threadId)) ?? ''
+  expect(note).toMatch(/ context="\d+k? \/ [\d.]+[kM]? tokens" duration="[^"]+" ended="\d{4}-\d\d-\d\dT\d\d:\d\d[+-]\d\d:\d\d" /)
+  // Not woken: no coordinator run, no new footer in the channel until the user writes.
+  expect((await client.session.active())[root]).toBeUndefined()
   expect((await discord.channel(channelId).getMessages()).filter(isFooter)).toHaveLength(footers.length)
   await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'What happened? recap-marker' })
   await waitForFooter({ discord, threadId: channelId, count: footers.length + 1 })
@@ -626,13 +654,13 @@ test('another thread of the channel wakes the coordinator with a short note; it 
   `)
 })
 
-test('a btw fork of the coordinator is a worker: no coordinator timers', async () => {
+test('a fork of the coordinator is a worker: no coordinator timers', async () => {
   const { discord, channelId } = twin
   const before = (await discord.channel(channelId).getThreads()).length
-  await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'Why that choice btw-marker. btw' })
+  await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'Why that choice btw-marker. fork' })
   const thread = await waitFor({
-    label: 'btw thread',
-    check: async () => (await discord.channel(channelId).getThreads()).slice(before).find((candidate) => candidate.name?.startsWith('btw:')) ?? null,
+    label: 'fork thread',
+    check: async () => (await discord.channel(channelId).getThreads()).slice(before).find((candidate) => candidate.name?.startsWith('fork:')) ?? null,
   })
   await waitForFooter({ discord, threadId: thread.id })
   const client = await server.client()
@@ -643,35 +671,98 @@ test('a btw fork of the coordinator is a worker: no coordinator timers', async (
   expect(roles.map((text) => (text.includes('## worker of a coordinator') ? 'worker' : 'coordinator'))).toEqual(['coordinator', 'worker'])
 })
 
-test('a stale coordinator role text is replaced: on a wake for that request, then stored at the next prompt', async () => {
+test('a btw in the coordinator channel answers there as a reply: no thread, never the coordinator', async () => {
+  const { discord, channelId } = twin
+  const before = (await discord.channel(channelId).getThreads()).length
+  const asked = await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'And the other choice btw-marker. btw' })
+  await waitFor({
+    label: 'btw answer',
+    check: async () => (await discord.channel(channelId).getMessages()).find((message) => message.message_reference?.message_id === asked.id && message.content === 'Side answer.') ?? null,
+  })
+  expect((await discord.channel(channelId).getThreads()).length).toBe(before)
+  const btw = Object.entries(bot.store.getState().btws).find(([, conversation]) => conversation === channelId)?.[0]
+  if (!btw) throw new Error('no btw session bound to the channel')
+  const fork = await (await server.client()).session.get({ sessionID: btw })
+  expect(Reflect.get(Object(fork.metadata?.['kimaki']), 'btw')).toBe(true)
+  // Its marker names the channel like the coordinator's, but the plugin makes it a worker.
+  const roles = await roleTexts(btw)
+  expect(roles.map((text) => (text.includes('## worker of a coordinator') ? 'worker' : 'coordinator'))).toEqual(['coordinator', 'worker'])
+})
+
+// The role text an older Kimaki stored: after an update (new plugin code) it is the latest one in the history.
+const staleRole = (marker = '') => `<system-reminder>\n<kimaki-coordinator>\nold-role-v0 ${marker}\n</kimaki-coordinator>\n</system-reminder>`
+// How often the model saw the current role text after the stale one.
+const rolesAfterStale = (raw: string) => raw.slice(raw.lastIndexOf('old-role-v0')).split('## coordinator: you coordinate this channel').length - 1
+
+test('a changed role text reaches an existing coordinator: every request of a <session-finished> wake has it, the next prompt stores it once', async () => {
   const { discord, channelId } = twin
   const root = bot.store.getState().roots[channelId]!
   const client = await server.client()
   const current = (await roleTexts(root)).at(-1)!
   const footers = (await discord.channel(channelId).getMessages()).filter(isFooter).length
-  // Like a role text of older plugin code, as the latest one in the history, waking the session.
-  await client.session.synthetic({ sessionID: root, text: '<system-reminder>\n<kimaki-coordinator>\nold role text stale-wake-marker\n</kimaki-coordinator>\n</system-reminder>' })
+  // resume: false, so it waits in the inbox and reaches the history together with the wake note.
+  await client.session.synthetic({ sessionID: root, text: staleRole(), resume: false })
+  const started = await send(bot, { channelId, name: 'Role task', prompt: 'role-job-marker do it', parentSessionId: root, senderSessionId: root })
+  if (started instanceof Error) throw started
+  await waitForFooter({ discord, threadId: started.threadId })
   await waitForFooter({ discord, threadId: channelId, count: footers + 1 })
-  await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'Again hello-marker' })
+  const requests = server.model.requests.length
+  await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'After the update hello-marker' })
   await waitForFooter({ discord, threadId: channelId, count: footers + 2 })
 
   const text = await discord.channel(channelId).text()
-  expect(text.slice(text.lastIndexOf('Session forked!')).replace(/<#\d+>/, '<#btw-thread>')).toMatchInlineSnapshot(`
-    "Session forked! Continue in <#btw-thread>
-    Woke on the stale role text.
+  expect(text.slice(text.lastIndexOf('Role wake done.'))).toMatchInlineSnapshot(`
+    "Role wake done.
     -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*
     --- from: user (tommy)
-    Again hello-marker
+    After the update hello-marker
     --- from: assistant (TestBot)
     Hello from the coordinator.
     -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*"
   `)
-  // The wake request already had the current role text after the stale one.
-  const wake = server.model.requests.findLast((item) => item.latestUserText.includes('stale-wake-marker'))
-  expect(wake?.latestUserText).toMatch(/stale-wake-marker[\s\S]*## coordinator: you coordinate this channel/)
+  // Both steps of the wake run: the current role text once, at the same place, so the second step reads the first from the cache.
+  const wake = server.model.requests.filter((item) => item.latestUserText.startsWith('<session-finished') && item.latestUserText.includes('role-job-answer'))
+  expect(wake.map((item) => rolesAfterStale(item.raw))).toEqual([1, 1])
+  expect(wake[1]!.raw.startsWith(wake[0]!.raw.slice(0, -1))).toBe(true)
+  // A wake stores nothing: the next prompt does, once.
+  const prompted = server.model.requests.slice(requests).find((item) => item.latestUserText.includes('After the update'))
+  expect(rolesAfterStale(prompted!.raw)).toBe(1)
   const roles = await roleTexts(root)
   expect(roles.at(-1)).toBe(current)
-  expect(roles.at(-2)).toContain('stale-wake-marker')
+  expect(roles.at(-2)).toContain('old-role-v0')
+})
+
+test('a queued prompt after a role change carries the role text in its own turn, with no turn for the role text alone', async () => {
+  const { discord, channelId } = twin
+  const root = bot.store.getState().roots[channelId]!
+  const client = await server.client()
+  const current = (await roleTexts(root)).at(-1)!
+  const footers = (await discord.channel(channelId).getMessages()).filter(isFooter).length
+  // A stale role text as the latest one in the history: it wakes the session.
+  await client.session.synthetic({ sessionID: root, text: staleRole('stale-wake-marker') })
+  await waitForFooter({ discord, threadId: channelId, count: footers + 1 })
+  const requests = server.model.requests.length
+  await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'Queued queued-role-marker. queue' })
+  await waitForFooter({ discord, threadId: channelId, count: footers + 2 })
+
+  const text = await discord.channel(channelId).text()
+  expect(text.slice(text.lastIndexOf('Woke on the stale role text.'))).toMatchInlineSnapshot(`
+    "Woke on the stale role text.
+    -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*
+    --- from: user (tommy)
+    Queued queued-role-marker. queue
+    --- from: assistant (TestBot)
+    Queued answer.
+    -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*"
+  `)
+  const queued = server.model.requests.slice(requests)
+  expect(queued.map((item) => item.latestUserText.split('\n')[0])).toEqual(['Queued queued-role-marker'])
+  expect(rolesAfterStale(queued[0]!.raw)).toBe(1)
+  expect((await roleTexts(root)).at(-1)).toContain('old-role-v0')
+  // The next steered prompt stores it.
+  await discord.channel(channelId).user(TEST_USER_ID).sendMessage({ content: 'Steered hello-marker' })
+  await waitForFooter({ discord, threadId: channelId, count: footers + 3 })
+  expect((await roleTexts(root)).at(-1)).toBe(current)
 })
 
 test('the coordinator shows typing while a worker runs in the background', async () => {
@@ -714,15 +805,10 @@ test('KIMAKI.md reaches every Kimaki session, KIMAKI_COORDINATOR.md only the coo
     const thread = await send(bot, { channelId, prompt: 'side-marker custom-thread-marker' })
     if (thread instanceof Error) throw thread
     await waitForFooter({ discord, threadId: thread.threadId })
-    // The thread's end wakes the coordinator (it answers IDLE): let that run finish before the edits.
-    const client = await server.client()
+    // The thread's end adds a silent note: let it arrive before the edits.
     await waitFor({
-      label: 'coordinator idle after the side thread note',
-      check: async () => {
-        const messages = await client.message.list({ sessionID: root, order: 'desc', limit: 10 })
-        const noted = messages.data.some((message) => message.type === 'synthetic' && message.text.includes(thread.threadId))
-        return (noted && !(root in (await client.session.active()))) || null
-      },
+      label: 'silent note of the side thread',
+      check: async () => (await coordinatorNotes(root)).pending.some((text) => text.includes(thread.threadId)) || null,
     })
     fs.writeFileSync(userFile, 'Answer like a pirate. user-file-v2\n')
     fs.rmSync(coordinatorFile)

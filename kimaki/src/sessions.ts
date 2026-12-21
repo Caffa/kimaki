@@ -1,12 +1,14 @@
 // Sessions and their threads: the only module that creates session threads
 // and binds sessions to them (spec 27.2). New sessions, /resume, /fork,
-// /fork-subagent, btw forks, the session marker and the instructions entry.
+// /fork-subagent, `. fork` threads, `. btw` sessions, the session marker and the instructions entry.
 
+import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { SessionMetadata } from '@opencode/client'
-import type { TextChannel } from 'discord.js'
+import { API } from '@discordjs/core/http-only'
+import { DiscordAPIError, RESTJSONErrorCodes, type TextChannel } from 'discord.js'
 import * as orm from 'drizzle-orm'
 
 import {
@@ -20,6 +22,7 @@ import {
   rootSession,
   routeText,
   sessionDirectory,
+  workingDirectory,
   textChannel,
   type Author,
   type Bot,
@@ -33,10 +36,12 @@ import { asSubtext, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import type { OpenCodeClient, OpencodeEndpoint } from './opencode-server.ts'
 import { logPrompt, prompt, runInSession, type Sender } from './prompt.ts'
-import { formatEcho, formatEchoPlain, formatEchoReply } from './queue.ts'
+import { replaceProjectChannel } from './project.ts'
+import { discordMessageId, formatEcho, formatEchoPlain, formatEchoReply } from './queue.ts'
 import type { Route } from './routes.ts'
 import * as schema from './schema.ts'
 import { disabledSkillRules } from './builtin-skills.ts'
+import { transcriptsDir } from './session-events.ts'
 import { baseInstructions, INSTRUCTION_KEY, type ScheduledRun } from './system-prompt.ts'
 import { createWorktree, isLinkedWorktree, resolveWorkingDirectory } from './worktrees.ts'
 
@@ -44,12 +49,8 @@ const logger = createLogger('SESSIONS')
 
 type PermissionRules = NonNullable<NonNullable<Parameters<OpenCodeClient['session']['create']>[0]>['permissions']>
 
-// Kimaki sessions ask with `kimaki buttons`. A wildcard deny removes the tool
-// from the model's tool list; forks and subagents inherit it, and later rules
-// (`--permission question:allow`) still win.
-const NO_QUESTION_TOOL = { action: 'question', resource: '*', effect: 'deny' } as const
-
-export function btwPrompt({
+// `. fork`: the first prompt of a fork in a new thread.
+export function forkPrompt({
   text,
   parentSessionId,
   sourceThreadId,
@@ -63,14 +64,27 @@ export function btwPrompt({
   threadId: string
 }): string {
   return [
-    'The user asked a side question while you were working on another task.',
-    'This is a forked session whose ONLY goal is to answer this question.',
-    'Do NOT continue, resume, or reference the previous task. Only answer the question below.',
+    'The user forked this session into a new thread for the request below. The original session keeps working on its own task.',
+    'Do NOT continue or resume the previous task. Only do what the request below asks.',
     '',
     `Parent session: ${parentSessionId} (thread <#${sourceThreadId}>)`,
     'Do NOT send messages to the parent session unless the user explicitly asks you to.',
     // The instructions entry is copied from the parent (prompt cache); these IDs win.
     `This fork has its own IDs: OpenCode session ${sessionId}, Discord thread ${threadId}.`,
+    '',
+    text,
+  ].join('\n')
+}
+
+// `. btw`: the first prompt of a fork that answers in the same conversation.
+export function btwPrompt({ text, parentSessionId, sessionId }: { text: string; parentSessionId: string; sessionId: string }): string {
+  return [
+    'The user asked a side question while the main session keeps working. This forked session only answers it.',
+    'Do NOT continue, resume, or reference the previous task. Answer the question below, short and direct.',
+    `Your answer shows in the same Discord thread, as a reply to the question. The main session (${parentSessionId}) does not see it.`,
+    'Do NOT send messages to the main session unless the user explicitly asks you to.',
+    // The instructions entry is copied from the parent (prompt cache): the thread is the same, the session is not.
+    `This fork has its own OpenCode session ID: ${sessionId}. Use it where a Kimaki command takes a session.`,
     '',
     text,
   ].join('\n')
@@ -85,9 +99,77 @@ export async function conversationProject(bot: Bot, conversation: Conversation) 
   if (!row) return new DiscordError({ operation: `find the project of channel ${channelId}` })
   const sessionId = rootSession(bot, conversation.id)
   if (sessionId instanceof Error) return sessionId
-  const directory = await sessionDirectory(bot, sessionId)
+  const directory = await workingDirectory(bot, { sessionId, projectDirectory: row.directory })
   if (directory instanceof Error) return directory
   return { channelId, projectDirectory: row.directory, directory }
+}
+
+// OpenCode no longer has the session: its data was reset (a container without a
+// persistent volume) or the session was deleted. Every call for it fails.
+export function isSessionGone(error: Error): boolean {
+  return error instanceof OpenCodeError && error.cause instanceof Error && error.cause.name === 'SessionNotFoundError'
+}
+
+// The conversation of a gone session continues in a new session bound in its place.
+// The new session gets the old transcript path, so it can read the earlier messages.
+export async function replaceGoneSession(
+  bot: Bot,
+  { conversation, sessionId, route, author }: { conversation: Conversation; sessionId: string; route: Route; author: Author },
+): Promise<Error | string> {
+  const channelId = projectChannelOf(conversation)
+  if (!channelId) return new DiscordError({ operation: `find the channel of conversation ${conversation.id}` })
+  const defaults = await bot.db.query.channel_directories
+    .findFirst({ where: { channel_id: channelId }, with: { channel_model: true, channel_agent: true } })
+    .catch((cause) => new DbError({ operation: 'read channel defaults', cause }))
+  if (defaults instanceof Error) return defaults
+  if (!defaults) return new ConfigError({ reason: 'This channel is not configured with a project directory' })
+  const channel = await textChannel(bot, channelId)
+  if (channel instanceof Error) return channel
+  const directory = defaults.directory
+  const plugin = await bot.features.waitForPlugin(directory)
+  if (plugin instanceof Error) return plugin
+  const coordinator = conversation.id === channelId
+  // The coordinator keeps its agent and model: a worker's `kimaki send --agent` names the worker's agent.
+  const selection = coordinator && route.kind === 'steer' ? { kind: 'steer' as const, text: route.text } : route
+  const chosen = await agentAndModel(bot, { defaults, route: selection, directory })
+  if (chosen instanceof Error) return chosen
+  const session = await oc(bot, 'session.create', (client) =>
+    client.session.create({
+      title: coordinator ? `coordinator: ${channel.name}` : conversation.name,
+      location: { directory },
+      ...(chosen.model && { model: chosen.model }),
+      ...(chosen.agent && { agent: chosen.agent }),
+      permissions: disabledSkillRules(bot.disabledSkills),
+      metadata: { kimaki: { threadId: conversation.id, channelId, source: 'discord', ...(bot.warmupTimers && { warmup: bot.warmupTimers }), ...cliContext(bot) } },
+    }),
+  )
+  if (session instanceof Error) return session
+  bot.analytics.track('session_created', { has_worktree: false, source: 'discord' })
+  const instructions = await putInstructions(bot, { sessionId: session.id, conversation, channel, directory, userId: author.id })
+  if (instructions instanceof Error) return instructions
+  const transcript = path.join(transcriptsDir({ dataDir: bot.dataDir }), `${sessionId}.md`)
+  if (fs.existsSync(transcript)) {
+    const text = [
+      `<previous-session id="${sessionId}">`,
+      `This conversation had an earlier OpenCode session that no longer exists. Its transcript is ${transcript}. Read it when the user refers to earlier messages or work.`,
+      '</previous-session>',
+    ].join('\n')
+    const noted = await oc(bot, 'session.synthetic', (client) =>
+      client.session.synthetic({ sessionID: session.id, text, description: 'previous session transcript', metadata: { source: 'kimaki-previous-session', sessionID: sessionId }, resume: false }),
+    )
+    if (noted instanceof Error) return noted
+  }
+  const rebound = await bot.db
+    .update(schema.thread_sessions)
+    .set({ session_id: session.id })
+    .where(orm.eq(schema.thread_sessions.thread_id, conversation.id))
+    .catch((cause) => new DbError({ operation: 'update thread_sessions', cause }))
+  if (rebound instanceof Error) return rebound
+  bot.eventLoop.unbind(conversation.id)
+  await bot.eventLoop.bind({ threadId: conversation.id, sessionId: session.id, channelId, directory, isNew: true })
+  bot.effects.run(conversation.id, [{ type: 'send', text: asSubtext(`Session ${sessionId} no longer exists in OpenCode. Continuing in a new session.`) }])
+  logger.warn(`session ${sessionId} of conversation ${conversation.id} is gone from OpenCode, replaced by ${session.id}`)
+  return session.id
 }
 
 // /cwd and `kimaki session cwd`: show the cwd, or move the session to a
@@ -197,6 +279,74 @@ export async function agentSelection(
   return lastError ?? new ConfigError({ reason: `Agent \`${agent}\` is not available in this project. Use /agent to select one.` })
 }
 
+// Models with credentials in this location, with their thinking levels (`variants`).
+export async function enabledModels(bot: Pick<Bot, 'opencode'>, directory: string) {
+  const location = { directory }
+  const load = () =>
+    Promise.all([
+      oc(bot, 'model.list', (client) => client.model.list({ location })),
+      oc(bot, 'provider.list', (client) => client.provider.list({ location })),
+    ])
+  let [models, providers] = await load()
+  // TODO: drop the retry once OpenCode awaits location load. model.list and provider.list return
+  // empty data on the first call for a cold location (reproduced on v2.0.26 with a fresh directory).
+  for (let attempt = 0; attempt < 5 && !(models instanceof Error) && models.data.length === 0; attempt++) {
+    await sleep(300)
+    ;[models, providers] = await load()
+  }
+  if (models instanceof Error) return models
+  if (providers instanceof Error) return providers
+  const names = new Map(providers.data.map((provider) => [provider.id, provider.name]))
+  return models.data
+    .filter((model) => model.enabled)
+    .map((model) => ({ ...model, providerName: names.get(model.providerID) ?? model.providerID }))
+}
+
+// The error lists the model's thinking levels, so the caller can pick a valid one.
+export function checkVariant(
+  info: { providerID: string; id: string; variants: ReadonlyArray<{ id: string }> },
+  variant: string,
+): ConfigError | ModelChoice {
+  if (!info.variants.some((candidate) => candidate.id === variant)) {
+    const known = info.variants.map((candidate) => `\`${candidate.id}\``).join(', ') || 'none'
+    return new ConfigError({ reason: `\`${info.providerID}/${info.id}\` has no thinking level \`${variant}\`. Available: ${known}` })
+  }
+  return { providerID: info.providerID, id: info.id, variant }
+}
+
+// The model OpenCode runs a session without its own model on: its agent's model, else the
+// default model (SessionRunnerModel.select in OpenCode 2.4). `agent` null: OpenCode's default agent.
+async function agentOrDefaultModel(bot: Pick<Bot, 'opencode'>, { directory, agent }: { directory: string; agent: string | null }) {
+  const agents = await primaryAgents(bot, directory)
+  if (agents instanceof Error) return agents
+  const selected = agent ? agents.find((candidate) => candidate.id === agent) : agents[0]
+  if (selected?.model) return selected.model
+  const fallback = await oc(bot, 'model.default', (client) => client.model.default({ location: { directory } }))
+  if (fallback instanceof Error) return fallback
+  return fallback.data ?? null
+}
+
+// `model` with thinking level `variant` (`kimaki send --variant`). No model: the one the session's `agent` runs on.
+export async function withVariant(
+  bot: Pick<Bot, 'opencode'>,
+  { directory, model, agent, variant }: { directory: string; model: { providerID: string; id: string } | null; agent: string | null; variant: string },
+): Promise<Error | ModelChoice> {
+  const [models, base] = await Promise.all([enabledModels(bot, directory), model ?? agentOrDefaultModel(bot, { directory, agent })])
+  if (models instanceof Error) return models
+  if (base instanceof Error) return base
+  if (!base) return new ConfigError({ reason: 'No model configured. Pass --model provider/model or set one with /model.' })
+  const info = models.find((candidate) => candidate.providerID === base.providerID && candidate.id === base.id)
+  if (!info) return new ConfigError({ reason: `Model \`${base.providerID}/${base.id}\` is not available in this project. Run \`opencode models\` to list the models.` })
+  return checkVariant(info, variant)
+}
+
+// From the next step of the session.
+export async function switchModel(bot: Bot, { sessionId, model }: { sessionId: string; model: ModelChoice }) {
+  const choice = { providerID: model.providerID, id: model.id, ...(model.variant && { variant: model.variant }) }
+  const result = await oc(bot, 'session.switchModel', (client) => client.session.switchModel({ sessionID: sessionId, model: choice }))
+  if (result instanceof Error) return result
+}
+
 // OpenCode switches the agent and model separately, including the configured variant.
 export async function switchAgent(
   bot: Bot,
@@ -225,10 +375,7 @@ export async function switchAgent(
   }
   const choice = model ?? selected.model
   if (choice) {
-    const switched = await oc(bot, 'session.switchModel', (client) => client.session.switchModel({
-      sessionID: sessionId,
-      model: { providerID: choice.providerID, id: choice.id, ...(choice.variant && { variant: choice.variant }) },
-    }))
+    const switched = await switchModel(bot, { sessionId, model: choice })
     if (switched instanceof Error) return switched
   }
   const switched = await oc(bot, 'session.switchAgent', (client) => client.session.switchAgent({ sessionID: sessionId, agent: selected.agent }))
@@ -414,9 +561,10 @@ type ChannelDefaults = {
 
 // Agent and model of a new session: an agent the input asked for, else the
 // channel agent; the model from the input, that agent, the channel, the global default.
+// `variant` sets the thinking level of that model (OpenCode's default model when none is set).
 async function agentAndModel(
   bot: Bot,
-  { defaults, route, directory, explicitModel }: { defaults: ChannelDefaults | undefined; route: Route; directory: string; explicitModel?: ModelChoice },
+  { defaults, route, directory, explicitModel, variant }: { defaults: ChannelDefaults | undefined; route: Route; directory: string; explicitModel?: ModelChoice; variant?: string },
 ) {
   let requestedAgent = (route.kind === 'steer' && route.agent) || defaults?.channel_agent?.agent_name || null
   // Bot-level default agent (--default-agent): only when no route or channel preference exists.
@@ -436,7 +584,9 @@ async function agentAndModel(
   const agentModel = (route.kind === 'steer' && route.agent) ? picked?.model : null
   const global = await globalModel(bot)
   if (global instanceof Error) return global
-  const choice = explicitModel ?? agentModel ?? parseModel(defaults?.channel_model?.model_id, defaults?.channel_model?.variant) ?? picked?.model ?? global
+  const withVariantModel = explicitModel ?? agentModel ?? parseModel(defaults?.channel_model?.model_id, defaults?.channel_model?.variant) ?? picked?.model ?? global
+  const choice = variant ? await withVariant(bot, { directory, model: withVariantModel, agent: picked?.agent ?? null, variant }) : withVariantModel
+  if (choice instanceof Error) return choice
   const model = choice
     ? { providerID: choice.providerID, id: choice.id, ...(choice.variant && { variant: choice.variant }) }
     : undefined
@@ -457,6 +607,7 @@ export async function startSession(
     threadName: explicitName,
     files: requestedFiles = [],
     model: explicitModel,
+    variant,
     permissions,
     parentSessionId,
     sender,
@@ -471,7 +622,7 @@ export async function startSession(
     channelId: string
     directory: string
     // The first input: a prompt, a shell command or an OpenCode command.
-    route: Exclude<Route, { kind: 'btw' | 'new-session' | 'queue' }>
+    route: Exclude<Route, { kind: 'btw' | 'fork' | 'new-session' | 'queue' }>
     author: Author
     // More Discord users to add to the thread, next to the author (`kimaki send --user`).
     members?: readonly string[]
@@ -487,6 +638,8 @@ export async function startSession(
     files?: readonly PromptFile[]
     // Overrides the channel model for this session.
     model?: ModelChoice
+    // Thinking level of the session's model, checked against the model (`kimaki send --variant`).
+    variant?: string
     permissions?: PermissionRules
     parentSessionId?: string
     sender?: Sender
@@ -539,7 +692,7 @@ export async function startSession(
     const directory = checkout?.directory ?? input.directory
     const plugin = await bot.features.waitForPlugin(directory)
     if (plugin instanceof Error) return plugin
-    const chosen = await agentAndModel(bot, { defaults, route, directory, explicitModel })
+    const chosen = await agentAndModel(bot, { defaults, route, directory, explicitModel, variant })
     if (chosen instanceof Error) return chosen
     return { checkout, directory, files: input.files, ...chosen }
   })()
@@ -571,7 +724,7 @@ export async function startSession(
       location: { directory },
       ...(model && { model }),
       ...(agent && { agent }),
-      permissions: [NO_QUESTION_TOOL, ...disabledSkillRules(bot.disabledSkills), ...(permissions ?? [])],
+      permissions: [...disabledSkillRules(bot.disabledSkills), ...(permissions ?? [])],
       metadata: { kimaki },
     }),
   )
@@ -635,7 +788,7 @@ export async function startCoordinator(
     files = [],
   }: {
     channel: TextChannel
-    route: Exclude<Route, { kind: 'btw' | 'new-session' | 'queue' }>
+    route: Exclude<Route, { kind: 'btw' | 'fork' | 'new-session' | 'queue' }>
     author: Author
     messageId: string
     files?: readonly PromptFile[]
@@ -659,7 +812,7 @@ export async function startCoordinator(
       location: { directory },
       ...(chosen.model && { model: chosen.model }),
       ...(chosen.agent && { agent: chosen.agent }),
-      permissions: [NO_QUESTION_TOOL, ...disabledSkillRules(bot.disabledSkills)],
+      permissions: disabledSkillRules(bot.disabledSkills),
       metadata: { kimaki: { threadId: channel.id, channelId: channel.id, source: 'discord', ...(bot.warmupTimers && { warmup: bot.warmupTimers }), ...cliContext(bot) } },
     }),
   )
@@ -694,7 +847,7 @@ export async function endCoordinator(bot: Bot, channelId: string): Promise<DbErr
   bot.eventLoop.unbind(channelId)
 }
 
-// --- Sessions that get a new thread: /resume, /fork, /fork-subagent, btw.
+// --- Sessions that get a new thread: /resume, /fork, /fork-subagent, `. fork`.
 
 // Binds an existing session to a new thread. Order matters:
 //
@@ -747,9 +900,10 @@ async function adoptSession(
     const { task: _task, taskId: _taskId, ...rest } = readMarker(session.metadata)?.fields ?? {}
     const marker = scheduledTask ? { ...rest, taskId: scheduledTask.id, task: scheduledTask } : rest
     const kimaki = { ...marker, source: scheduledTask ? 'task' : 'discord', ...cliContext(bot), threadId: thread.id, channelId: channel.id }
-    // A session with its own question rule (a fork, or --permission) keeps it.
+    // The session keeps its own rules; disabled skills it does not deny yet come first, so its rules still win.
     const rules = session.permissions ?? []
-    const permissions = rules.some((rule) => rule.action === 'question') ? rules : [NO_QUESTION_TOOL, ...disabledSkillRules(bot.disabledSkills), ...rules]
+    const missing = disabledSkillRules(bot.disabledSkills).filter((skill) => !rules.some((rule) => rule.action === skill.action && rule.resource === skill.resource))
+    const permissions = [...missing, ...rules]
     const marked = await oc(bot, 'session.update', (client) =>
       client.session.update({ sessionID: sessionId, metadata: { ...session.metadata, kimaki }, permissions }),
     )
@@ -820,7 +974,38 @@ export async function channelForDirectory(bot: Bot, directory: string) {
   )
   const project = projects.find((_, index) => matches[index])
   if (!project) return new ConfigError({ reason: `No project channel for ${directory}. Pass --channel.` })
-  return project.channel_id
+  const live = await liveProject(bot, project)
+  if (live instanceof Error) return live
+  return live.channel_id
+}
+
+// A project row with a channel that still exists in Discord. A text channel the
+// user deleted gets a new one for the same directory, and the row moves to it.
+export async function liveProject<T extends { channel_id: string; directory: string; channel_type: string; guild_id: string | null }>(
+  bot: Bot,
+  project: T,
+): Promise<DbError | DiscordError | T> {
+  const fetched = await bot.discord.channels
+    .fetch(project.channel_id)
+    .catch((cause) => new DiscordError({ operation: `fetch channel ${project.channel_id}`, cause }))
+  if (!(fetched instanceof Error)) return project
+  const deleted = fetched.cause instanceof DiscordAPIError && fetched.cause.code === RESTJSONErrorCodes.UnknownChannel
+  if (!deleted || project.channel_type !== 'text' || !project.guild_id) return fetched
+  const replaced = await replaceProjectChannel({
+    api: new API(bot.discord.rest),
+    db: bot.db,
+    guildId: project.guild_id,
+    channelId: project.channel_id,
+    directory: project.directory,
+    machine: bot.machine,
+  })
+  if (replaced instanceof Error) return replaced
+  const old = project.channel_id
+  const moved = <V>(record: Readonly<Record<string, V>>) =>
+    Object.fromEntries(Object.entries(record).map(([id, value]) => [id === old ? replaced.channelId : id, value]))
+  bot.store.setState((state) => ({ verbosity: moved(state.verbosity), coordinator: moved(state.coordinator) }))
+  logger.log(`channel ${old} of ${project.directory} was deleted; replaced by ${replaced.channelId}`)
+  return { ...project, channel_id: replaced.channelId }
 }
 
 // Binds an existing session of the channel's project to a new thread.
@@ -829,6 +1014,9 @@ export async function resume(bot: Bot, { channelId, sessionId, author }: { chann
   if (channel instanceof Error) return channel
   if (project instanceof Error) return project
   if (!project) return new ConfigError({ reason: 'This channel is not configured with a project directory' })
+  if (bot.store.getState().btws[sessionId]) {
+    return new ConfigError({ reason: 'This is a btw session: reply to one of its messages to continue it, or end a reply with `. fork` to move it to a new thread.' })
+  }
   const info = await oc(bot, 'session.get', (client) => client.session.get({ sessionID: sessionId }))
   if (info instanceof Error) return info
   if (await resolveWorkingDirectory({ projectDirectory: project.directory, candidate: info.location.directory }) instanceof Error) {
@@ -941,36 +1129,40 @@ export async function fork(
   })
 }
 
-// Fork the whole session into a new "btw:" thread that answers one side
-// question (V1 /btw). The source session keeps running. The fork inherits
+// `. fork`: fork the whole session (the root, or a btw the user replied to) into a
+// new "fork:" thread with a prompt. The source keeps running. The fork inherits
 // messages, agent, model and instructions, so its prompt cache is warm.
-export async function forkBtw(
+export async function forkWithPrompt(
   bot: Bot,
   {
     source,
+    sessionId: sourceSessionId,
     text,
     author,
     messageId,
     files = [],
     agent,
+    model,
     parentSessionId,
     sender,
   }: {
     source: Conversation
+    // The session to fork: the conversation's root, or one of its btws.
+    sessionId: string
     text: string
     author: Author
     messageId: string
     files?: readonly PromptFile[]
-    // Another agent for the fork (/btw agent option, voice message); default keeps the source agent.
+    // Another agent for the fork (voice message, `kimaki send --agent`); default keeps the source agent.
     agent?: string
+    // `kimaki send --model/--variant` with `. fork`: only the fork switches, the source keeps its model.
+    model?: ModelChoice | null
     // Explicit `kimaki send --parent-session`, recorded in the fork's marker.
     parentSessionId?: string
     sender?: Sender
   },
 ): Promise<ConfigError | OpenCodeUnavailableError | OpenCodeError | DiscordError | DbError | { threadId: string; sessionId: string }> {
-  logPrompt({ route: { kind: 'btw', text }, author, target: `btw fork of ${source.id}`, files })
-  const sourceSessionId = rootSession(bot, source.id)
-  if (sourceSessionId instanceof Error) return sourceSessionId
+  logPrompt({ route: { kind: 'fork', text }, author, target: `fork of ${sourceSessionId}`, files })
   const project = await conversationProject(bot, source)
   if (project instanceof Error) return project
   // Check the agent before creating anything, so an unknown name leaves no half set up thread.
@@ -984,17 +1176,17 @@ export async function forkBtw(
   const [forked, thread] = await Promise.all([
     oc(bot, 'session.fork', (client) => client.session.fork({ sessionID: sourceSessionId })),
     channel.threads
-      .create({ name: `btw: ${text.replace(/\s+/g, ' ')}`.slice(0, 100), autoArchiveDuration: 1440 })
-      .catch((cause) => new DiscordError({ operation: 'create btw thread', cause })),
+      .create({ name: `fork: ${text.replace(/\s+/g, ' ')}`.slice(0, 100), autoArchiveDuration: 1440 })
+      .catch((cause) => new DiscordError({ operation: 'create fork thread', cause })),
   ])
   // Either side failed: remove the other so nothing is left half set up.
   if (forked instanceof Error) {
-    if (!(thread instanceof Error)) await thread.delete('btw fork failed').catch(() => undefined)
+    if (!(thread instanceof Error)) await thread.delete('fork failed').catch(() => undefined)
     return forked
   }
   if (thread instanceof Error) {
     const removed = await oc(bot, 'session.remove', (client) => client.session.remove({ sessionID: forked.id }))
-    if (removed instanceof Error) logger.warn(`discard btw fork ${forked.id}`, removed)
+    if (removed instanceof Error) logger.warn(`discard fork ${forked.id}`, removed)
     return thread
   }
 
@@ -1008,7 +1200,8 @@ export async function forkBtw(
     ...(followers.length > 0 && { followers }),
   }
   const fromCoordinator = !source.isThread()
-  const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, metadata: { kimaki } }))
+  // A fork of a btw must not keep its `btw` marker field: the new marker replaces the copied one.
+  const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, title: thread.name, metadata: { kimaki } }))
   if (marked instanceof Error) return marked
   // A fork of a thread keeps its copied instructions (prompt cache); a fork of a coordinator gets thread
   // ones. The plugin makes it a worker (plugin/coordinator.ts).
@@ -1024,25 +1217,23 @@ export async function forkBtw(
     isNew: false,
   })
   if (bound instanceof Error) return bound
-  for (const id of followers) await thread.members.add(id).catch((e: Error) => logger.warn(`add btw member`, e))
+  for (const id of followers) await thread.members.add(id).catch((e: Error) => logger.warn(`add fork member`, e))
   const intro = await thread
     .send({
       content: `${asSubtext(`Reusing context from <#${source.id}>`)}\n${formatEchoReply({ username: author.username, text })}`.slice(0, 2_000),
       allowedMentions: { parse: [] },
       flags: SILENT_MESSAGE_FLAGS,
     })
-    .catch((cause) => new DiscordError({ operation: 'send btw intro', cause }))
+    .catch((cause) => new DiscordError({ operation: 'send fork intro', cause }))
   if (intro instanceof Error) return intro
-  if (agent) {
-    const switched = await switchAgent(bot, { sessionId: forked.id, directory: project.directory, agent })
-    if (switched instanceof Error) return switched
-  }
+  const switched = await switchForkModel(bot, { sessionId: forked.id, directory: project.directory, agent, model })
+  if (switched instanceof Error) return switched
 
   const sent = await prompt(bot, {
     sessionId: forked.id,
     threadId: thread.id,
     threadName: thread.name,
-    text: btwPrompt({ text, parentSessionId: sourceSessionId, sourceThreadId: source.id, sessionId: forked.id, threadId: thread.id }),
+    text: forkPrompt({ text, parentSessionId: sourceSessionId, sourceThreadId: source.id, sessionId: forked.id, threadId: thread.id }),
     author,
     messageId,
     delivery: 'steer',
@@ -1052,4 +1243,131 @@ export async function forkBtw(
   if (sent instanceof Error) return sent
   void noteWorkerStarted(bot, { sender, sessionId: forked.id, threadId: thread.id, title: thread.name })
   return { threadId: thread.id, sessionId: forked.id }
+}
+
+// The agent or model a fork asked for; without either it keeps the source's.
+async function switchForkModel(
+  bot: Bot,
+  { sessionId, directory, agent, model }: { sessionId: string; directory: string; agent?: string; model?: ModelChoice | null },
+) {
+  if (agent) {
+    const switched = await switchAgent(bot, { sessionId, directory, agent, model })
+    if (switched instanceof Error) return switched
+    return
+  }
+  if (model) return switchModel(bot, { sessionId, model })
+}
+
+// `. btw` and /btw: fork the session (the root, or a btw the user replied to) to answer
+// one side question in the same conversation, as Discord replies to the question
+// (thread-reducer.ts). The source keeps running. No new thread: the fork's copied
+// instructions name the right thread, so its prompt cache stays warm. A Discord reply
+// to one of its messages continues it (btw_messages).
+export async function askBtw(
+  bot: Bot,
+  {
+    source,
+    sessionId: sourceSessionId,
+    text,
+    author,
+    messageId,
+    files = [],
+    agent,
+    model,
+    parentSessionId,
+    sender,
+    echo,
+  }: {
+    source: Conversation
+    // The session to fork: the conversation's root, or one of its btws.
+    sessionId: string
+    text: string
+    author: Author
+    // The question's Discord message (or the /btw reply): the answer replies to it.
+    messageId: string
+    files?: readonly PromptFile[]
+    // Another agent for the btw (/btw agent option, voice message); default keeps the source agent.
+    agent?: string
+    model?: ModelChoice | null
+    parentSessionId?: string
+    sender?: Sender
+    // Shown before the answer when no Discord message holds the question (`kimaki send`).
+    echo?: string
+  },
+): Promise<ConfigError | OpenCodeUnavailableError | OpenCodeError | DiscordError | DbError | { threadId: string; sessionId: string }> {
+  logPrompt({ route: { kind: 'btw', text }, author, target: `btw of ${sourceSessionId} in ${source.id}`, files })
+  const project = await conversationProject(bot, source)
+  if (project instanceof Error) return project
+  if (agent) {
+    const selected = await agentSelection(bot, { directory: project.directory, agent })
+    if (selected instanceof Error) return selected
+  }
+  const forked = await oc(bot, 'session.fork', (client) => client.session.fork({ sessionID: sourceSessionId }))
+  if (forked instanceof Error) return forked
+  const stored = await (async () => {
+    // The fork copied the source's marker: followers and parent stay, a routine's task does not.
+    const { task: _task, taskId: _taskId, ...fields } = readMarker(forked.metadata)?.fields ?? {}
+    const kimaki = {
+      ...fields,
+      source: 'discord',
+      ...cliContext(bot),
+      threadId: source.id,
+      channelId: project.channelId,
+      // The plugin gives it no coordinator role, keep-alives or compaction (plugin/coordinator.ts).
+      btw: true,
+      ...(parentSessionId && { parentSessionId }),
+    }
+    const title = `btw: ${text.replace(/\s+/g, ' ')}`.slice(0, 100)
+    const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, title, metadata: { ...forked.metadata, kimaki } }))
+    if (marked instanceof Error) return marked
+    const inserted = await bot.db
+      .insert(schema.btw_sessions)
+      .values({ session_id: forked.id, thread_id: source.id })
+      .catch((cause) => new DbError({ operation: 'insert btw_sessions', cause }))
+    if (inserted instanceof Error) return inserted
+  })()
+  if (stored instanceof Error) {
+    const removed = await oc(bot, 'session.remove', (client) => client.session.remove({ sessionID: forked.id }))
+    if (removed instanceof Error) logger.warn(`discard btw ${forked.id}`, removed)
+    return stored
+  }
+  bot.eventLoop.bindBtw({ threadId: source.id, sessionId: forked.id })
+  logger.log(`btw session ${forked.id} bound to ${source.id}`)
+  const question = discordMessageId(messageId)
+  const recorded = question ? await recordBtwMessage(bot, { messageId: question, sessionId: forked.id }) : undefined
+  if (recorded instanceof Error) return recorded
+  const switched = await switchForkModel(bot, { sessionId: forked.id, directory: project.directory, agent, model })
+  if (switched instanceof Error) return switched
+  const sent = await prompt(bot, {
+    sessionId: forked.id,
+    threadId: source.id,
+    threadName: source.name,
+    text: btwPrompt({ text, parentSessionId: sourceSessionId, sessionId: forked.id }),
+    author,
+    messageId,
+    delivery: 'steer',
+    files,
+    sender,
+    echo,
+  })
+  if (sent instanceof Error) return sent
+  return { threadId: source.id, sessionId: forked.id }
+}
+
+export async function recordBtwMessage(bot: Pick<Bot, 'db'>, { messageId, sessionId }: { messageId: string; sessionId: string }): Promise<DbError | void> {
+  const inserted = await bot.db
+    .insert(schema.btw_messages)
+    .values({ message_id: messageId, session_id: sessionId })
+    .onConflictDoNothing()
+    .catch((cause) => new DbError({ operation: 'insert btw_messages', cause }))
+  if (inserted instanceof Error) return inserted
+}
+
+// The btw session a Discord reply continues: the replied message belongs to a btw of this conversation.
+export async function btwOfReply(bot: Pick<Bot, 'db'>, { messageId, conversationId }: { messageId: string; conversationId: string }): Promise<DbError | string | null> {
+  const row = await bot.db.query.btw_messages
+    .findFirst({ where: { message_id: messageId }, with: { session: true } })
+    .catch((cause) => new DbError({ operation: 'read btw_messages', cause }))
+  if (row instanceof Error) return row
+  return row?.session?.thread_id === conversationId ? row.session_id : null
 }

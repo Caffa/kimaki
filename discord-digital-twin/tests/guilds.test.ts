@@ -6,7 +6,9 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import {
   ChannelType,
   Client,
+  DiscordAPIError,
   GatewayIntentBits,
+  RESTJSONErrorCodes,
   TextChannel,
   Role,
 } from 'discord.js'
@@ -207,5 +209,43 @@ describe('guild management routes', () => {
       .sort((a, b) => a!.rawPosition - b!.rawPosition)
       .map((channel) => channel!.name)
     expect([...order.values()]).toEqual(['third', 'second', 'first'])
+  })
+
+  test('simulateChannelDelete emits channelDelete and the channel answers 404', async () => {
+    const guild = await client.guilds.fetch(discord.guildId)
+    const created = await guild.channels.create({ name: 'deleted-in-ui', type: ChannelType.GuildText })
+    const deleted = new Promise<string>((resolve) => client.once('channelDelete', (channel) => resolve(channel.id)))
+    await discord.simulateChannelDelete({ channelId: created.id })
+    expect(await deleted).toBe(created.id)
+    const fetched = await client.channels.fetch(created.id).catch((error: DiscordAPIError) => error.code)
+    expect(fetched).toBe(RESTJSONErrorCodes.UnknownChannel)
+  })
+
+  test('roles a user creates, assigns and deletes reach the bot cache', async () => {
+    const guild = await client.guilds.fetch(discord.guildId)
+    const roleCreated = new Promise<Role>((resolve) => client.once('roleCreate', resolve))
+    const role = await discord.createRole({ name: 'Kimaki' })
+    await roleCreated
+    const memberUpdated = new Promise<void>((resolve) => client.once('guildMemberUpdate', () => resolve()))
+    await discord.setMemberRoles({ userId: testUserId, roles: [role.id] })
+    await memberUpdated
+    const assigned = guild.members.cache.get(testUserId)?.roles.cache.map((r) => r.name)
+    const roleDeleted = new Promise<void>((resolve) => client.once('roleDelete', () => resolve()))
+    await discord.deleteRole({ roleId: role.id })
+    await roleDeleted
+    expect({
+      assigned,
+      afterDelete: guild.members.cache.get(testUserId)?.roles.cache.map((r) => r.name),
+    }).toMatchInlineSnapshot(`
+      {
+        "afterDelete": [
+          "@everyone",
+        ],
+        "assigned": [
+          "@everyone",
+          "Kimaki",
+        ],
+      }
+    `)
   })
 })

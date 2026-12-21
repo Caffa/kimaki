@@ -13,6 +13,8 @@
 //
 // Attachments become prompt files; voice messages are transcribed into the
 // same Route as text. Edits and deletes of queued messages update the queue.
+// A Discord reply to a message of a btw (its question, answers, follow-ups)
+// continues that btw session instead of the root (btw_messages in SQLite).
 //
 // A voice message gets one subtext status reply while transcription rounds fail
 // ("retrying in 4s"). It is deleted on success, or becomes the error with a Retry
@@ -40,7 +42,7 @@ import {
 } from 'discord.js'
 import * as errore from 'errore'
 
-import { fetchThread, isCoordinatorChannel, oc, projectOf, rootSession, sessionDirectory, type Author, type Bot, type PromptFile } from './bot.ts'
+import { fetchThread, isCoordinatorChannel, oc, projectOf, rootSession, workingDirectory, type Author, type Bot, type PromptFile } from './bot.ts'
 import { ConfigError } from './errors.ts'
 import { failedVoiceDir, type FailedVoiceRecord, type FailedVoiceRetry } from './failed-voice.ts'
 import { asSubtext, button, buttonRow, formatError, NOTIFY_MESSAGE_FLAGS, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
@@ -51,7 +53,7 @@ import { cancelQueuedPrompt, dispatch, promptIdForMessage, requeueEdited, send }
 import { REMOTE_PROMPT_FILE, REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX } from './remote-send.ts'
 import { echoPayloads, formatEcho, queuedItemFor } from './queue.ts'
 import { parseTextMessage, type Route } from './routes.ts'
-import { primaryAgents, startCoordinator, startSession } from './sessions.ts'
+import { btwOfReply, primaryAgents, startCoordinator, startSession } from './sessions.ts'
 import { EmptyTranscriptionError, isVoiceAttachment, NoTranscriptionKeyError, parseVoiceMessage, TranscriptionApiError, TranscriptionBlockedError, transcribe, voiceMediaType, type AttachmentLike } from './voice.ts'
 
 const logger = createLogger('INGRESS')
@@ -355,7 +357,7 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, voiceRet
     attachments: attachments.filter((attachment) => attachment !== voice),
   })
   if (files instanceof Error) return routeError(files)
-  const directory = sessionId && voice ? await sessionDirectory(bot, sessionId) : project.directory
+  const directory = sessionId && voice ? await workingDirectory(bot, { sessionId, projectDirectory: project.directory }) : project.directory
   if (directory instanceof Error) return routeError(directory)
 
   let audio: Buffer | null = null
@@ -440,16 +442,26 @@ async function deliverRoute(bot: Bot, input: {
     }
   }
 
+  // A Discord reply to a btw question or answer continues that btw session.
+  const conversationId = thread?.id ?? (coordinator ? channelId : null)
+  const sessionId = conversationId ? bot.store.getState().roots[conversationId] : undefined
+  const btw = conversationId && sessionId && message?.reference?.messageId
+    ? await btwOfReply(bot, { messageId: message.reference.messageId, conversationId })
+    : null
+  if (btw instanceof Error) return reportError(btw)
+  const startedNote = (result: { threadId: string }) =>
+    route.kind === 'fork' ? `Session forked! Continue in <#${result.threadId}>` : `Started a new session in <#${result.threadId}>`
+
   // Coordinator: the channel is the conversation of one long session.
   if (coordinator && channel?.type === ChannelType.GuildText) {
     // A spoken agent is for a new thread: the coordinator keeps its own agent and model.
-    const result = route.kind === 'new-session' || (route.kind === 'steer' && route.agent)
+    const result = route.kind === 'new-session' || (route.kind === 'steer' && route.agent && !btw)
       ? await startSession(bot, { channelId, directory: projectDirectory, route: { kind: 'steer', text: route.text, ...(route.agent && { agent: route.agent }) }, author, messageId, startMessageId: null, files })
       : bot.store.getState().roots[channel.id]
-        ? await dispatch(bot, { conversation: channel, route, author, messageId, files })
+        ? await dispatch(bot, { conversation: channel, route, author, messageId, files, btw: btw ?? undefined })
         : await startCoordinator(bot, {
             channel,
-            // Queue and btw need a session to wait for or fork from: the first input is a plain prompt.
+            // Queue, btw and fork need a session to wait for or fork from: the first input is a plain prompt.
             route: route.kind === 'shell' || route.kind === 'command' || route.kind === 'skill' || route.kind === 'steer' ? route : { kind: 'steer', text: route.text },
             author,
             messageId,
@@ -457,13 +469,12 @@ async function deliverRoute(bot: Bot, input: {
           })
     if (result instanceof Error) return reportError(result)
     if (!result || result.threadId === channel.id) return
-    const note = route.kind === 'btw' ? `Session forked! Continue in <#${result.threadId}>` : `Started a new session in <#${result.threadId}>`
-    await message?.reply({ content: asSubtext(note), allowedMentions: { repliedUser: false }, flags: SILENT_MESSAGE_FLAGS }).catch(() => undefined)
+    await message?.reply({ content: asSubtext(startedNote(result)), allowedMentions: { repliedUser: false }, flags: SILENT_MESSAGE_FLAGS }).catch(() => undefined)
     return
   }
 
   if (!thread) {
-    // A channel message starts a session. Queue and btw need one to wait
+    // A channel message starts a session. Queue, btw and fork need one to wait
     // for or fork from: here they are plain prompts.
     const first = route.kind === 'shell' || route.kind === 'command' || route.kind === 'skill' ? route : { ...route, kind: 'steer' as const }
     const started = await startSession(bot, {
@@ -482,12 +493,11 @@ async function deliverRoute(bot: Bot, input: {
     return
   }
 
-  const result = await dispatch(bot, { conversation: thread, route, author, messageId, files })
+  const result = await dispatch(bot, { conversation: thread, route, author, messageId, files, btw: btw ?? undefined })
   if (result instanceof Error) return result
-  if (!result) return
-  const note =
-    route.kind === 'btw' ? `Session forked! Continue in <#${result.threadId}>` : `Started a new session in <#${result.threadId}>`
-  await message?.reply({ content: asSubtext(note), allowedMentions: { repliedUser: false }, flags: SILENT_MESSAGE_FLAGS }).catch(() => undefined)
+  // A btw answers in this thread: no note.
+  if (!result || result.threadId === thread.id) return
+  await message?.reply({ content: asSubtext(startedNote(result)), allowedMentions: { repliedUser: false }, flags: SILENT_MESSAGE_FLAGS }).catch(() => undefined)
 }
 
 // A transient voice failure: the audio and metadata are persisted and the

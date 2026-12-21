@@ -268,11 +268,12 @@ test('CLI help documents the supported P7 commands', async () => {
         -d, --project <path>            Project directory of the new thread
         --thread <id>                   Continue this thread (ID or URL)
         -s, --session <id>              Continue this session: session ID, thread ID or thread URL
-        -p, --prompt <text>             Prompt; thread suffixes . queue (. q) and . btw are supported (required)
+        -p, --prompt <text>             Prompt; thread suffixes . queue (. q), . btw and . fork are supported (required)
         -f, --file <path>               Attach a local file (repeatable)
         -n, --name <text>               Thread name
         --agent <name>                  Agent ID
-        --model <provider/model>        Model for the new session
+        --model <provider/model>        Model for the session; provider/model#variant also sets the thinking level
+        --variant <name>                Thinking level (variant) of the model, e.g. high. Alone it keeps the model the session would use
         -u, --user <id>                 Add this Discord user to the thread (repeatable)
         --cwd <path>                    Existing project subfolder or linked Git worktree
         --worktree [name]               Create a custom Git worktree (automatic name when omitted)
@@ -342,7 +343,8 @@ test('CLI help documents the supported P7 commands', async () => {
         --prompt <text>                 New prompt
         --send-at <when>                New schedule: UTC ISO date ending in Z, or cron (UTC)
         --agent <name>                  Agent for the scheduled session
-        --model <provider/model>        Model for the scheduled session
+        --model <provider/model>        Model for the scheduled session; provider/model#variant also sets the thinking level
+        --variant <name>                Thinking level (variant) of the model, e.g. high
         -u, --user <id>                 Discord user ID added to each run's thread
         --pre-run <command>             Command to run before each run
         --allow-concurrency <bool>      true | false
@@ -367,13 +369,17 @@ test('CLI help documents the supported P7 commands', async () => {
         --archived                      Include archived threads
         --json                          Output as JSON
 
+      thread remove-user <thread>       Remove a user from a thread (thread ID, URL or session ID). Its answers then reach them only through the coordinator
+        --data-dir <path>               Data directory (default: ~/.kimaki)
+        -u, --user <id>                 Discord user ID or mention to remove
+
       user list                         Find Discord users for mentions
         --data-dir <path>               Data directory (default: ~/.kimaki)
         -g, --guild <id>                Guild to search
         -q, --query <text>              Name filter
         --json                          Output as JSON
 
-      upload-to-discord <...files>      Attach local files to a session thread or the Kimaki voice channel chat. Pass many files in one call: Discord shows them numbered in argument order
+      upload-to-discord <...files>      Attach local files to a session thread or the Kimaki voice channel chat. Pass many files in one call: Discord shows them numbered in argument order, images in one swipeable gallery
         --data-dir <path>               Data directory (default: ~/.kimaki)
         -s, --session <id>              Session ID, Discord thread ID or thread URL (default: OPENCODE_SESSION_ID)
         -c, --channel <id>              Kimaki voice channel to post in (default in voice calls: KIMAKI_CHANNEL_ID)
@@ -511,10 +517,7 @@ test('send settings reach native session creation; notifications create no sessi
   `)
   const info = await (await server.client()).session.get({ sessionID: ids.sessionId })
   expect(info.location.directory).toBe(subdir)
-  expect(info.permissions).toEqual([
-    { action: 'question', resource: '*', effect: 'deny' },
-    { action: 'shell', resource: '*', effect: 'deny' },
-  ])
+  expect(info.permissions).toEqual([{ action: 'shell', resource: '*', effect: 'deny' }])
   await expect(cli(['send', '--thread', ids.threadId, '-p', 'Must not run', '--permission', 'shell:deny']))
     .rejects.toMatchObject({ stderr: expect.stringContaining('--permission applies only to new sessions') })
   expect(info.metadata?.['kimaki']).toMatchObject({ parentSessionId: 'ses_parent' })

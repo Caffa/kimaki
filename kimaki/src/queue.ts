@@ -36,7 +36,7 @@ export type PendingInput = {
   username: string | null
   // Discord message the prompt came from (the ack replies to it).
   messageId: string | null
-  // The first answer text replies to this message. Only in a coordinator channel:
+  // Every answer text of its run replies to this message. Only in a coordinator channel:
   // a thread holds one conversation, so turns need no extra delimiter there.
   // Not for acked items: their "Queued message sent" reply marks the start.
   replyTo: string | null
@@ -59,7 +59,8 @@ export function discordMessageId(messageId: string): string | null {
   return /^\d+$/.test(messageId) ? messageId : null
 }
 
-function inputFields({ payload, channelId }: { payload: { text: string; metadata?: { readonly [key: string]: JsonValue } }; channelId: string }) {
+// Who sent an inbox prompt and how the thread shows it. Also read for btw prompts (thread-reducer.ts).
+export function promptFields({ payload, channelId }: { payload: { text: string; metadata?: { readonly [key: string]: JsonValue } }; channelId: string }) {
   const text = stripTurnContext(payload.text)
   const discord = payload.metadata?.['discord']
   // Sent outside Discord (TUI, other clients): echo it like V1 external sync did.
@@ -181,7 +182,7 @@ export function enqueueInput(
   const { draft, emit, data, busy } = slice
   const { item, inboxID } = data
   if (item.type !== 'user' || draft.inbox.some((candidate) => candidate.inboxID === inboxID)) return
-  const { external, ...fields } = inputFields({ payload: item.payload, channelId: draft.channelId })
+  const { external, ...fields } = promptFields({ payload: item.payload, channelId: draft.channelId })
   // The expanded prompt of a command Kimaki ran: the queue echo shows the typed command, never the template.
   const command = external ? draft.commandPending : null
   if (external) draft.commandPending = null
@@ -242,7 +243,7 @@ export function hydrateQueue(slice: Slice & { inbox: readonly SessionInboxInfo[]
       if (existing.acked) markStarted(slice, existing)
       return { ...existing, delivery: 'steer' }
     }
-    const { external: _external, ...fields } = inputFields({ payload: item.payload, channelId: draft.channelId })
+    const { external: _external, ...fields } = promptFields({ payload: item.payload, channelId: draft.channelId })
     return { inboxID: item.id, delivery: item.delivery, ...fields, acked: item.delivery === 'queue' }
   })
 }

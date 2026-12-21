@@ -11,7 +11,7 @@ import { TEST_USER_ID, scriptedTurn, seedProjectChannel, slowTextMatcher, startO
 import { manageWorktree, newWorktree, setAutoWorktrees } from './commands/worktree-commands.ts'
 import { runLockRoute } from './lock-routes.ts'
 import { send } from './prompt.ts'
-import { forkBtw } from './sessions.ts'
+import { forkWithPrompt } from './sessions.ts'
 
 let server: OpencodeTestServer
 let twin: TestTwin
@@ -46,7 +46,7 @@ function hide(text: string) {
   return text.replaceAll(server.projectDirectory, 'PROJECT').replaceAll(dataDir, 'DATA').replace(/worktrees\/[a-f0-9]{8}/g, 'worktrees/HASH').replace(/<#\d+>/g, '<#THREAD>')
 }
 
-test('session cwd changes preserve the session and use the new location after restart and btw', async () => {
+test('session cwd changes preserve the session and use the new location after restart and fork', async () => {
   const sent = await send(bot, { channelId: twin.channelId, prompt: 'Start cwd session', name: 'cwd-test' })
   if (sent instanceof Error || !sent.sessionId) throw sent
   await waitForFooter({ discord: twin.discord, threadId: sent.threadId })
@@ -79,7 +79,7 @@ test('session cwd changes preserve the session and use the new location after re
   expect(fs.existsSync(path.join(server.projectDirectory, 'cwd.txt'))).toBe(false)
   const source = await bot.discord.channels.fetch(sent.threadId)
   if (!source?.isThread()) throw new Error('No thread')
-  const fork = await forkBtw(bot, { source, text: 'Side question', author: { id: TEST_USER_ID, username: 'tommy' }, messageId: 'cwd-btw' })
+  const fork = await forkWithPrompt(bot, { source, sessionId: sent.sessionId, text: 'Side question', author: { id: TEST_USER_ID, username: 'tommy' }, messageId: 'cwd-fork' })
   if (fork instanceof Error) throw fork
   await waitForFooter({ discord: twin.discord, threadId: fork.threadId })
   expect(hide(await twin.discord.thread(fork.threadId).text())).toMatchInlineSnapshot(`
@@ -113,6 +113,67 @@ test('native moves of a busy session update the live footer without aborting its
     Working directory: \`PROJECT/sub\`"
   `)
   expect((await client.session.get({ sessionID: sent.sessionId })).location.directory).toBe(path.join(server.projectDirectory, 'sub'))
+})
+
+test('a session whose worktree was removed outside kimaki moves back to the project on the next message', async () => {
+  const sent = await send(bot, { channelId: twin.channelId, prompt: 'Start in removed worktree', worktree: 'removed-later', name: 'removed-test' })
+  if (sent instanceof Error || !sent.sessionId) throw sent
+  await waitForFooter({ discord: twin.discord, threadId: sent.threadId })
+  const client = await server.client()
+  const directory = (await client.session.get({ sessionID: sent.sessionId })).location.directory
+  const removed = await git({ directory: server.projectDirectory, args: ['worktree', 'remove', '--force', directory] })
+  if (removed instanceof Error) throw removed
+  // OpenCode unloads idle locations (or restarts); only then does the missing folder fail.
+  await client.debug.location.evict({ location: { directory } })
+  await twin.discord.thread(sent.threadId).user(TEST_USER_ID).sendMessage({ content: 'After removal' })
+  await waitForFooter({ discord: twin.discord, threadId: sent.threadId, count: 2 })
+  expect(hide(await twin.discord.thread(sent.threadId).text())).toMatchInlineSnapshot(`
+    "--- from: assistant (TestBot)
+    -# » **CLI:** Start in removed worktree
+    -# *using deterministic-provider/deterministic-v2 ⋅ build*
+    ok
+    -# *removed-later ⋅ opencode/kimaki-removed-later ⋅ Ns ⋅ deterministic-v2*
+    --- from: user (tommy)
+    After removal
+    --- from: assistant (TestBot)
+    -# Working directory changed to PROJECT
+    ok
+    -# *Ns ⋅ deterministic-v2*"
+  `)
+  expect((await client.session.get({ sessionID: sent.sessionId })).location.directory).toBe(server.projectDirectory)
+})
+
+test('a thread whose session is gone from OpenCode continues in a new session with the old transcript', async () => {
+  const sent = await send(bot, { channelId: twin.channelId, prompt: 'Start before data reset', name: 'gone-test' })
+  if (sent instanceof Error || !sent.sessionId) throw sent
+  await waitForFooter({ discord: twin.discord, threadId: sent.threadId })
+  const transcript = path.join(dataDir, 'transcripts', `${sent.sessionId}.md`)
+  await expect.poll(() => fs.existsSync(transcript)).toBe(true)
+  // A restart with an OpenCode database that lost the session (a container without a volume).
+  await bot.stop()
+  const client = await server.client()
+  await client.session.remove({ sessionID: sent.sessionId })
+  bot = await startTestBot({ dataDir, twin, server })
+  await twin.discord.thread(sent.threadId).user(TEST_USER_ID).sendMessage({ content: 'After data reset' })
+  await waitForFooter({ discord: twin.discord, threadId: sent.threadId, count: 2 })
+  expect(hide(await twin.discord.thread(sent.threadId).text()).replaceAll(sent.sessionId, 'ses_OLD')).toMatchInlineSnapshot(`
+    "--- from: assistant (TestBot)
+    -# » **CLI:** Start before data reset
+    -# *using deterministic-provider/deterministic-v2 ⋅ build*
+    ok
+    -# *Ns ⋅ deterministic-v2*
+    --- from: user (tommy)
+    After data reset
+    --- from: assistant (TestBot)
+    -# Session ses_OLD no longer exists in OpenCode. Continuing in a new session.
+    -# *using deterministic-provider/deterministic-v2 ⋅ build*
+    ok
+    -# *Ns ⋅ deterministic-v2*"
+  `)
+  const replaced = bot.store.getState().roots[sent.threadId]
+  expect(replaced).not.toBe(sent.sessionId)
+  const request = server.model.requests.findLast((item) => item.latestUserText.includes('After data reset'))
+  expect(request?.raw).toContain(`Its transcript is ${transcript}`)
 })
 
 test('new-worktree forks context, and CLI creation and worktree toggle use the same directory policy', async () => {
