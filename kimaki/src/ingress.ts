@@ -161,6 +161,16 @@ function attachmentLike(attachment: Attachment): AttachmentLike {
   }
 }
 
+// Real Discord voice messages only: MessageFlags.IsVoiceMessage (8192), or a
+// waveform on an attachment ("currently for voice messages", per
+// discord-api-types). Uploaded audio files have neither and stay files.
+function isVoiceMessage(message: Message): boolean {
+  return (
+    message.flags.has(MessageFlags.IsVoiceMessage) ||
+    [...message.attachments.values()].some((attachment) => Boolean(attachmentLike(attachment).waveform?.trim()))
+  )
+}
+
 // Voice: transcribe first. The transcription picks the route (spec 9.4).
 // The audio bytes come from the caller: the live path downloads before routing
 // so a transient failure can be persisted for retry, and the retry path passes
@@ -261,7 +271,7 @@ export const voiceRetryRoutes: InteractionRoutes = { buttons: { [VOICE_RETRY_PRE
 async function retranscribeTarget(message: Message): Promise<Message | null> {
   if (!message.reference?.messageId || message.attachments.size > 0 || message.content.trim().toLowerCase() !== 'retranscribe') return null
   const replied = await message.fetchReference().catch(() => null)
-  return replied?.attachments.some((attachment) => isVoiceAttachment(attachmentLike(attachment))) ? replied : null
+  return replied && isVoiceMessage(replied) && replied.attachments.some((attachment) => isVoiceAttachment(attachmentLike(attachment))) ? replied : null
 }
 
 // A remote send envelope another machine's `kimaki send` posted in a channel this bot owns.
@@ -344,7 +354,7 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, voiceRet
   }
 
   const attachments = [...message.attachments.values()]
-  const voice = attachments.find((attachment) => isVoiceAttachment(attachmentLike(attachment)))
+  const voice = isVoiceMessage(message) ? attachments.find((attachment) => isVoiceAttachment(attachmentLike(attachment))) : undefined
   const status = voice ? voiceStatus(message, statusMessage) : null
   // Until the voice message has a route, every failure can be retried.
   const routeError = async (error: Error) => {

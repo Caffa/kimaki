@@ -5,7 +5,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { Client, GatewayIntentBits, ChannelType, Events, Partials } from 'discord.js'
 import type { Message as DjsMessage, TextChannel } from 'discord.js'
-import { ComponentType } from 'discord-api-types/v10'
+import { ComponentType, MessageFlags } from 'discord-api-types/v10'
 import { DigitalDiscord, getMessageVisibleText } from '../src/index.js'
 
 describe('messages and reactions', () => {
@@ -108,6 +108,19 @@ describe('messages and reactions', () => {
     `)
     expect(observed.content).toBe(content)
     expect(observed.author.id).toBe(testUserId)
+  })
+
+  test('sendVoiceMessage mirrors a real Discord voice message', async () => {
+    const guild = client.guilds.cache.first()!
+    const channel = await guild.channels.create({ name: 'voice-notes', type: ChannelType.GuildText })
+    const message = await discord.channel(channel.id).user(testUserId).sendVoiceMessage()
+
+    expect(await discord.channel(channel.id).text()).toMatchInlineSnapshot(`
+      "--- from: user (TestUser)
+      [attachment: voice-message.ogg]"
+    `)
+    expect(message.flags & MessageFlags.IsVoiceMessage).toBeTruthy()
+    expect(message.attachments[0]?.waveform ?? '').not.toBe('')
   })
 
   test('user actor helper can delete a message and dispatch messageDelete', async () => {

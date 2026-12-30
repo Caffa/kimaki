@@ -46,6 +46,14 @@ const matchers: DeterministicMatcher[] = [
     },
     then: { parts: textParts('I see an image') },
   },
+  reply('audio-marker', 'audio file ok'),
+  {
+    id: 'audio-solo',
+    priority: 500,
+    // An upload with no text: the model only sees the <attachments> turn context.
+    when: { latestUserTextRegex: '<attachments>[\\s\\S]*0-solo\\.mp3' },
+    then: { parts: textParts('solo audio ok') },
+  },
   reply('voice-steer', 'voice steer ok'),
   reply('voice-queue', 'voice queue ok'),
   reply('voice-fork', 'voice fork ok'),
@@ -160,6 +168,75 @@ test('image and text attachments reach the model as files', async () => {
   expect(JSON.stringify(discord).replaceAll(dataDir, '<data>').replace(/\/\d+\//g, '/<message>/').replace(/\d{6,}/g, 'ID')).toMatchInlineSnapshot(`"{"userId":"ID","username":"tommy","messageId":"ID","threadId":"ID","threadName":"What is this image-marker","attachments":[{"name":"dot.png","path":"<data>/attachments/<message>/0-dot.png","inline":true},{"name":"notes.txt","path":"<data>/attachments/<message>/1-notes.txt","inline":false},{"name":"archive.zip","path":"<data>/attachments/<message>/2-archive.zip","inline":false}]}"`)
 })
 
+test('an uploaded mp3 reaches the agent as a file, not a transcription', async () => {
+  const before = gemini.requests.length
+  const thread = await newThread(() =>
+    twin.discord.channel(twin.channelId).user(TEST_USER_ID).sendMessage({
+      content: 'Check this audio-marker',
+      attachments: [
+        {
+          id: '1',
+          filename: 'memo.mp3',
+          size: 15,
+          url: `data:audio/mpeg;base64,${Buffer.from('fake-mp3-bytes!').toString('base64')}`,
+          proxy_url: '',
+          content_type: 'audio/mpeg',
+        },
+      ],
+    }),
+  )
+  await waitForFooter({ discord: twin.discord, threadId: thread.id })
+  expect(await twin.discord.thread(thread.id).text()).toMatchInlineSnapshot(`
+    "--- from: user (tommy)
+    Check this audio-marker
+    [attachment: memo.mp3]
+    --- from: assistant (TestBot)
+    -# *using deterministic-provider/deterministic-v2 ⋅ build*
+    audio file ok
+    -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*"
+  `)
+  expect(gemini.requests.length).toBe(before)
+  const sessionId = bot.store.getState().roots[thread.id]!
+  const messages = await (await server.client()).message.list({ sessionID: sessionId })
+  const user = messages.data.find((message) => message.type === 'user')
+  expect(user?.type === 'user' && user.text).toBe('Check this audio-marker')
+  const discord = user?.type === 'user' ? user.metadata?.['discord'] : null
+  expect(JSON.stringify(discord).replaceAll(dataDir, '<data>').replace(/\/\d+\//g, '/<message>/').replace(/\d{6,}/g, 'ID')).toMatchInlineSnapshot(`"{"userId":"ID","username":"tommy","messageId":"ID","threadId":"ID","threadName":"Check this audio-marker","attachments":[{"name":"memo.mp3","path":"<data>/attachments/<message>/0-memo.mp3","inline":false}]}"`)
+})
+
+test('an audio file with no text still reaches the session', async () => {
+  const thread = await newThread(() =>
+    twin.discord.channel(twin.channelId).user(TEST_USER_ID).sendMessage({
+      content: '',
+      attachments: [
+        {
+          id: '1',
+          filename: 'solo.mp3',
+          size: 16,
+          url: `data:audio/mpeg;base64,${Buffer.from('solo-mp3-bytes!!').toString('base64')}`,
+          proxy_url: '',
+          content_type: 'audio/mpeg',
+        },
+      ],
+    }),
+  )
+  await waitForFooter({ discord: twin.discord, threadId: thread.id })
+  expect(await twin.discord.thread(thread.id).text()).toMatchInlineSnapshot(`
+    "--- from: user (tommy)
+    [attachment: solo.mp3]
+    --- from: assistant (TestBot)
+    -# *using deterministic-provider/deterministic-v2 ⋅ build*
+    solo audio ok
+    -# *main ⋅ Ns ⋅ N% ⋅ deterministic-v2*"
+  `)
+  expect(thread.name).toBe('Kimaki session')
+  const sessionId = bot.store.getState().roots[thread.id]!
+  const messages = await (await server.client()).message.list({ sessionID: sessionId })
+  const user = messages.data.find((message) => message.type === 'user')
+  const discord = user?.type === 'user' ? user.metadata?.['discord'] : null
+  expect(JSON.stringify(discord).replaceAll(dataDir, '<data>').replace(/\/\d+\//g, '/<message>/').replace(/\d{6,}/g, 'ID')).toMatchInlineSnapshot(`"{"userId":"ID","username":"tommy","messageId":"ID","threadId":"ID","threadName":"Kimaki session","attachments":[{"name":"solo.mp3","path":"<data>/attachments/<message>/0-solo.mp3","inline":false}]}"`)
+})
+
 test('voice in a channel starts a session with the transcription and the spoken agent', async () => {
   const thread = await newThread(() =>
     twin.discord
@@ -246,6 +323,8 @@ test('a long voice transcript is echoed in full over several messages, in a chan
 })
 
 // https://github.com/remorses/kimaki/issues/235
+// These are real Discord voice messages (voice-flagged) with odd media types,
+// not uploaded audio files: uploads are handed to the agent as files instead.
 test('uploaded audio files with odd Discord media types are transcribed', async () => {
   const user = twin.discord.channel(twin.channelId).user(TEST_USER_ID)
   const before = gemini.requests.length

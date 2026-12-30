@@ -1988,11 +1988,14 @@ export class ScopedUserActor {
     embeds,
     attachments,
     messageReference,
+    flags,
   }: {
     content: string
     embeds?: APIEmbed[]
     attachments?: APIAttachment[]
     messageReference?: APIMessageReference
+    // e.g. MessageFlags.IsVoiceMessage
+    flags?: number
   }) {
     return this.discord.simulateUserMessage({
       channelId: this.channelId,
@@ -2001,6 +2004,7 @@ export class ScopedUserActor {
       embeds,
       attachments,
       messageReference,
+      flags,
     })
   }
 
@@ -2018,6 +2022,9 @@ export class ScopedUserActor {
   }: { content?: string; url?: string; contentType?: string; filename?: string } = {}) {
     return this.sendMessage({
       content: content ?? '',
+      // Real Discord voice messages carry the IsVoiceMessage flag and a
+      // waveform on the attachment ("currently for voice messages").
+      flags: MessageFlags.IsVoiceMessage,
       attachments: [
         {
           id: generateSnowflake(),
@@ -2026,6 +2033,7 @@ export class ScopedUserActor {
           size: 1024,
           url,
           proxy_url: url,
+          waveform: Buffer.from('waveform').toString('base64'),
         },
       ],
     })
