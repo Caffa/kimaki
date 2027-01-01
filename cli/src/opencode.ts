@@ -597,7 +597,7 @@ async function startSingleServer({
     port.toString(),
     '--print-logs',
     '--log-level',
-    'WARN',
+    'warn',
   ]
 
   const {
